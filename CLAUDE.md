@@ -47,6 +47,7 @@ bash scripts/pull_logs.sh                            # 拉日志到 logs/<时间
 - `deploy.sh` 在子项目现编失败时会**静默退出**（`set -e`），务必确认输出里有 `Respawning init-managed carlife-daemon...` 和模块文件 push 记录，必要时在盒子上 `sha256sum` 核对。
 - 部署前先备份盒子上将被覆盖的文件（惯例：`/data/adb/carlife/*.<轮次>.bak`）。
 - 关键日志：`/cache/carlife/logs/daemon.log`（开机时间线 `boot up=…`、`EARLY_USB_*`、`AOA_START_MATCHED`）、`service.log`（service.d 脚本）、MdMain 结构化日志同目录；`logcat -s sd` 为 goc 蓝牙栈（sdsdk816）。
+- `md.jsonl` 每次启动轮转且行车中很快被触控日志刷满；跨重启的现场看 `x7_Log`（`pull_logs.sh --full`），MdMain 关键事件以 logcat 标签 `CarLifeMD` 写入。
 - 只连接用户指定的盒子；同网段可能还有其他 adb 设备，不要误操作。
 
 ## 红线
@@ -62,7 +63,7 @@ bash scripts/pull_logs.sh                            # 拉日志到 logs/<时间
 - **post-fs-data 阶段**持久属性尚未加载，用 `magisk resetprop -p` 读取；Magisk 在此阶段之后才做 magic mount。
 - **静态 RRO**：Android 9 的 `/data/resource-cache/overlays.list` 与模块内 overlay APK 不一致会导致 system_server 开机循环；改动 overlay 后必须清理该缓存（`deploy.sh` 与 `tbox_rro_guard.sh` 已处理）。
 - **系统 App 隐藏**：不要用 Magisk `.replace` 移除系统 APK——Android 9 会清空该包数据。**persistent 应用**（如 MainAiBox `com.carsyso.main`，会弹「设备未激活」）`pm disable-user` 后开机仍会被拉起，`force-stop` 也杀不掉；用 `pm hide`（数据保留，**下次开机**起不再启动）。它必须在重启进 CarPlay **之前** `pm unhide`：system_server 很早就启动其 `MainService`，各 SDK 客户端的 `MainSDKService` 只在 `onCreate` 绑定一次。TboxUsbSwitch 切模式时处理，`service.d/tbox_vd_input.sh` 兜底（归属标记 `/cache/carlife/.mainaibox_hidden`）。隐藏的包不在 `pm list packages` / `pm path` 中，需加 `-u`；隐藏会丢弃其 appops 设置。
-- **goc 蓝牙栈**：命令写 `/dev/goc_serial`（`AT#xx`，见盒子 `/system/config.ini`），配对序号 1 起；`SE` 会断开全部 profile。
+- **goc 蓝牙栈**：命令写 `/dev/goc_serial`（`AT#xx`，见盒子 `/system/config.ini`），配对序号 1 起；`SE` 会断开全部 profile。蓝牙音乐不是 Android 媒体会话：注入的 `KEYCODE_MEDIA_*` 会被转给最后的媒体按键接收者（别的 App），控制蓝牙音乐要用 `MS` 播放 / `MB` 暂停 / `MD` 下一首 / `ME` 上一首；播放状态看 `send_ind::MU`（4 播放、3 已连接），但手机报的状态不可靠（iPhone 上的 YouTube 会边放边报暂停）：`logcat -s sd` 的 `uart recv: N byte/s`（芯片经 H5 串口送上来的数据，A2DP 约 28 KB/s）才说明手机在发码流，`a2dp 5s: N byte/s` 是 sdsdk816 实际写给 AudioTrack 的 PCM（正常约 176 KB/s），两者对比可区分「手机没发」和「盒子没播」。HCI 抓包：`persist.suding.bt.snoop.enable=1` → `/data/goc/btsnoop.log`（sdsdk816 每次启动清空）。
 - 盒子开机时钟可能是 2009 年，不要按时间戳排序/清理文件，用序号。
 - **PackageManager 解析缓存**（`/data/system/package_cache/*/<APK名或包目录名>-<flags>`）只要比 APK 的 mtime 新就会复用；时钟未对时部署的文件 mtime 是 1970，改了 APK 也不会重新解析（曾导致去导航栏 overlay 一直按 static 处理、拿不到 idmap）。模块 `post-fs-data.sh` 每次开机会清掉本模块 APK 的缓存；排查 overlay/priv-app 不生效时先看 `dumpsys overlay` 的 `mState`。
 - 盒子 busybox awk 不能直接读 `/dev/kmsg`，需经 `cat` + FIFO。

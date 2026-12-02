@@ -1,6 +1,6 @@
 # 开发进度跟踪
 
-> 最后更新：2026-11-25 · 分支 `feat/round8-hu-keys`（基于 `main` `5ddd4e3`，未合并）
+> 最后更新：2026-12-02 · 分支 `feat/round8-hu-keys`（基于 `main` `5ddd4e3`，未合并）
 >
 > 本文件只记录**当前状态与待办**：每轮改动后更新「当前迭代」「盒子部署状态」「上车验证清单」，完成的事项移入「历史里程碑」。
 > 根因分析与设计细节写在 [docs/CUSTOMIZATIONS.md](docs/CUSTOMIZATIONS.md)，逐轮交接记录在 [docs/HANDOFF.md](docs/HANDOFF.md)，部署方法见 [docs/DEPLOY.md](docs/DEPLOY.md)。
@@ -23,9 +23,9 @@
 | 仅音乐模式下 BT 音乐被静音 | 🏠 | Round 6c 修复，家中暂停/继续均恢复有声；XQBluetooth 界面仍显示"蓝牙已断开"（仅显示问题） |
 | 开机自动拉起 CarLife | 🟡 | 盒子已提前到 ~7–8 s 以 CarLife 设备出现；此前 4 次车上开机车机均未发起 AOA，待按受控步骤复测 |
 | TboxCarLauncher 16:9 驾舱桌面（v1.2+） | 🟡 | 9da347e…f8cc04a 引入，未记录完整车测结果 |
-| TboxUsbSwitch v1.7 | 📋 | 「电话音频」与「手机蓝牙」合并为「电话：车机蓝牙 / 经盒子 USB」，无效组合自动修正；未部署（v1.6 在盒子上） |
+| TboxUsbSwitch v1.7 | 🟡 | 「电话音频」与「手机蓝牙」合并为「电话：车机蓝牙 / 经盒子 USB」，无效组合自动修正；切模式前隐藏 / 取消隐藏 MainAiBox；已部署 |
 | CarLife 模式下「原车」App 回到车机 | 🟡 | MdMain 发 `MSG_CMD_GO_TO_DESKTOP 0x10021`（经 `@tbox_carlife_md` 控制 socket，由 launcher 拦截 `com.ds.backcar`） |
-| 车机电话键（经盒子 USB 通话） | 📋 | CarLife `PHONE_CALL/END/END_MUTE` → goc `CE/CF/CG`；未部署 |
+| 车机电话键（经盒子 USB 通话） | 🟡 | CarLife `PHONE_CALL/END/END_MUTE` → goc `CE/CF/CG`；已部署 |
 | CarLife 模式隐藏 MainAiBox | ✅ | Round 9 改为 `pm hide`：开机不再启动（无「设备未激活」），切模式数据不丢 |
 | 开源发布准备 | 🔧 | 历史已清理（第 5 节）；待推送公开仓库 |
 
@@ -36,8 +36,17 @@
 | # | 问题 | 修复 | 状态 |
 | --- | --- | --- | --- |
 | 设备未激活 | Round 7 的 `pm disable-user` 拦不住 persistent 应用：MainAiBox 开机仍以 `added application` 启动并弹 Toast | 改用 `pm hide`；`tbox_vd_input.sh` 迁移旧标记，隐藏当次开机用 appops 屏蔽 Toast | ✅ 车上确认不再显示 |
+| 通话后无声 | 车机蓝牙通话挂断后，蓝牙音乐不自动恢复（手动恢复有声） | 车机失去 / 重新获得媒体焦点时发 `MODULE_CONTROL` MUSIC=0 / MUSIC=1。改为在蓝牙音乐在播（或 3 s 内刚停）时用 goc `AT#MB` / `AT#MS`，车机媒体键在蓝牙音乐播放时也走 goc（`hu_bt_music_key`）。12-02 车测发现失去焦点 3–8 s 内快速恢复时偶发 `goc_play_sent=false`：因 `AT#MB` 后手机仍持续发约 5 s 静音 A2DP 尾流且 `audio_pause a2dp` 未清 `rx_n`，`bt.music` 仍滞留为 4。现 `carlife-daemon.sh` 在 `ON_PAUSE_MUSIC` 后 6 s 抑制 `stream=1` 并在 `audio_pause a2dp` / `a2dp_player_stop` / 断链时清 `rx_n`；`MdMain` 记下 `AT#MB` 时刻的 `playStarts`，恢复时未观测到新起播即发 `AT#MS` | 🟡 已部署（12-02），待车测 |
+| 音源仲裁 | 手机蓝牙音乐与盒子 App 同时播放时车机键控制对象不明 | 后开始播放的音源胜出：App 开播时蓝牙在播 → `AT#MB` 暂停手机，车机键发给 App；手机恢复播放时 App 在播 → 注入 `MEDIA_PAUSE` 暂停 App，车机键发给蓝牙。`sdsdk816`（uid 0）自己的 AudioTrack 不算 App。日志 `music_source` | 🟡 已部署（11-27），待车测 |
+| 蓝牙音乐卡顿 | 11-30 车测 YouTube 断声 5–15 s（`uart recv` 正常、`a2dp 5s` 归零）；12-01/12-02 车测 Apple Music / YouTube 出现 150 ms–1.2 s 短卡顿 | 12-01/12-02 车测日志显示 `uart recv` 先跌至 9–20 KB/s 随后出现 31–32 KB/s 补发脉冲，导致 85 ms 的 `AudioTrack` 缓冲欠载；12-02 将手机贴近盒子后后半程 22 分钟零卡顿、波动显著降低，指向射频/空口丢包。另查出 `post-fs-data.sh` 轮转 `btsnoop.log` 跨 FBE 目录 `mv` 报 `EPERM` 静默失败：已改为在 `/data/goc/` 原地轮转为 `btsnoop.1..3.log`；`carlife-daemon.sh` 新增 `BT_A2DP_DIP` 捕获 <7 s 的播放中跌落，继续配合 `BT_A2DP_STALL*` 采集 | 🔍 采集中（12-02 修复轮转与短卡顿日志） |
+| 蓝牙音质（SBC Bitpool） | `btsnoop.log` 发现原厂 `sdsdk816` 没开 AAC（无 AAC 解码器）且硬编码把 SBC `Max Bitpool` 压到 32（212 kbps），低于 A2DP 中档 | 新增 `scripts/patch_sdsdk816.py` 补丁 5 处 `0x20 -> 0x35`（1 处 Sink SEP 注册 `0x53dd6..0x53de7` + 4 处 `app_a2dp_connect` 首选配置 `0x53f4a/53f7a/53faa/53fda`），将 SBC 上限提至 **Bitpool 53（328 kbps）**，经 Magisk 模块挂载 `/system/bin/sdsdk816`（原厂二进制不入库、不动 `/system` 分区）。家中实测主/被动连接均协商为 `bitpool=53`（119 B/帧，328.0 kbps），`uart recv` 42–44 KB/s、`a2dp 5s` 177 KB/s 无报错 | 🏠 家中通过，待车测稳定性 |
+| 卡片状态 | 有声音但音乐卡片显示暂停 | YouTube 会在继续播放时报 AVRCP「暂停」（广告、Now Playing 信息丢失）。daemon（`bt.music`，供 MdMain 仲裁）和 VdInputBridge（卡片）改为：手机报播放，**或**串口连续 3 s 收到 A2DP 码流，都算播放；状态变化记 `BT_MUSIC a -> b` | 🟡 已部署，待车测 |
 | CarPlay 恢复 | 开机完成后才恢复时，`MainService` 未启动，SDK 客户端只绑定一次，实测 6 个只剩 1 个 | 兜底路径补启动 `MainService` 并重启各 `MainSDKService`（实测 5 个系统客户端恢复，launcher 的次要数据源需再重启一次） | 🏠 已部署 |
-| 切换 App | 重启前应先隐藏 / 取消隐藏 | TboxUsbSwitch 切模式命令加入 `pm hide` / `pm unhide`（命令已在盒子实测，6 个客户端全部恢复） | 📋 随 v1.7，未部署 |
+| 切换 App | 重启前应先隐藏 / 取消隐藏 | TboxUsbSwitch 切模式命令加入 `pm hide` / `pm unhide`（命令已在盒子实测，6 个客户端全部恢复） | 🟡 随 v1.7 已部署 |
+
+11-30 早上一趟 Wi-Fi 断连：手机热点（5 GHz 149 信道）停发 beacon，盒子心跳失败断开，之后手机约 10 分钟拒绝重连（assoc reject 30 / auth 超时）；盒子驱动无异常，属手机热点侧。
+
+排查记录：MdMain 的 `md.jsonl` 每次启动都轮转、行车中被触控日志刷满，车上现场常常丢失；关键音频 / 按键事件现在同时写 logcat 标签 `CarLifeMD`，由盒子 `savelog` 跨重启保存在 `/storage/emulated/0/x7_Log/and_*.ini`（`pull_logs.sh --full`）。另：某次开机 Magisk 记录 `Safe mode triggered`，当次不加载模块与 service.d（跑成 CarPlay）；`tbox_rro_guard` / `tbox_vd_input` 的一次性恢复在下一次开机生效，触发原因待查。
 
 家中实测：迁移 → CarPlay（兜底）→ CarLife → CarPlay（预先取消隐藏）→ CarPlay（兜底+重绑）→ CarLife；MainAiBox 设置、数据库 hash 与 inode 始终不变。CarPlay 模式未接车机时 `com.android.se` / `com.android.phone` 周期性 ANR 与本改动无关（MainAiBox 正常启动时同样出现）。卸载脚本的恢复未实测。
 
@@ -71,6 +80,20 @@ Codex 复审（`codex review --uncommitted`）：无问题。
 
 ## 3. 盒子部署状态
 
+**2026-12-02 23:28 部署（当前）**，备份于 `/data/adb/carlife/pre-btfix.bak/`。`carlife-md-api28.jar`、`carlife-daemon.sh` 已热重启生效；补丁版 `sdsdk816`（Bitpool 32→53）已写入 Magisk 模块并内存 bind-mount 重启生效；`post-fs-data.sh` 下次开机生效。当前模式 CarLife，`persist.suding.bt.snoop.enable=1`，`fps=30`。
+
+| 文件 | SHA-256 |
+| --- | --- |
+| `/data/adb/carlife/carlife-md-api28.jar` | `aadae23fc2d87ce16ddf83cb69ac925b9c4b1da80402fb9f1389a74268597993` |
+| `/data/adb/carlife/carlife-daemon.sh` | `0e9b774e7ef4aec730d2b191dd2be73e66c3a2035fcbfe54f5295dbfde3611c0` |
+| `/data/adb/modules/tbox_carlife/post-fs-data.sh` | `3b4bcd4be939ff6a1d1e32d13df1cf86841e1188d1d5b8c685be45a39a277ab6` |
+| `/data/adb/modules/tbox_carlife/system/bin/sdsdk816` | `b3f60737cacf421218098acd16788cdea6385407c9cf6276633e0ca93da9e0c1` |
+| `…/priv-app/TboxCarLauncher/TboxCarLauncher.apk` | `567737bdd24e1c13ca51ff82bc6c6e4b72583927e7cae4f3dfc98fd4dd8c1c3d` |
+
+此前 **2026-11-30 23:18** 部署备份于 `/data/adb/carlife/pre-btstream.bak/`。
+
+以下为 11-24 的记录：
+
 部署时间 2026-11-24 20:51，已重启验证。部署前文件备份于 `/data/adb/carlife/pre-review.bak/`。
 
 | 文件 | SHA-256 |
@@ -97,6 +120,12 @@ Codex 复审（`codex review --uncommitted`）：无问题。
 - [ ] **BT 进度条（#5 #6）**：播放无歌手曲目不归零；暂停、继续后不回跳。
 - [ ] **仅音乐模式**：放歌 → 暂停 → 再放，一直有声，日志有 `BT_PHONE_MUSIC_UNMUTED`。
 - [x] **MainAiBox（Round 9）**：CarLife 模式不再出现「设备未激活」。
+- [ ] **通话后音乐（Round 9）**：播放蓝牙音乐 → 车机蓝牙来电 / 去电 → 挂断后音乐自动恢复且有声；`x7_Log` 的 `CarLifeMD` 标签中依次有 `audio_module_control`、`audio_bt_pause`、`audio_hu_resume`（`goc_play_sent`）。
+- [ ] **车机媒体键（Round 9）**：蓝牙音乐播放时，车机播放 / 暂停 / 上一首 / 下一首控制手机（`hu_bt_music_key`）。
+- [ ] **音源仲裁（Round 9）**：蓝牙音乐播放中打开盒子 App 播放 → 手机暂停、车机键控制 App；再在手机上恢复音乐 → App 暂停、车机键控制手机（`music_source`）。
+- [ ] **蓝牙音乐卡顿采集 & SBC Bitpool 53 验证**：用盒子蓝牙放音乐/视频一段时间，确认音质正常无破音、`uart recv` 升至 ~42–44 KB/s 且 `a2dp 5s` 稳在 ~176 KB/s，记下是否有卡顿。回家后拉 `/data/goc/btsnoop.1.log`（确认协商为 `bitpool=53` / `328 kbps`）和 `daemon.log` 的 `BT_A2DP_DIP` / `BT_A2DP_STALL*`；若 328 kbps 在车上易卡顿可改用 `--bitpool 45`；结束后 `setprop persist.suding.bt.snoop.enable 0`。
+- [ ] **卡片状态**：YouTube 播放（含广告）时卡片一直显示播放；手机上暂停约 3–5 s 内卡片变暂停（`BT_MUSIC 4 -> 3`）。
+- [ ] **车机挂断键（Round 8，已随 jar 部署）**：经盒子 USB 通话时车机接听/挂断键生效，日志 `hu_phone_key`。
 - [ ] **MainAiBox（Round 9）**：切到 CarPlay 后原厂 CarPlay 能正常连接。
 - [ ] **系统 dock**：CarPlay 与 CarLife 模式下左侧都不再出现原厂 dock，桌面铺满全宽。
 - [ ] **60fps 投屏**：画面流畅、无花屏，`MD_STARTED … fps=60`。
