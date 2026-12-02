@@ -419,6 +419,15 @@ GOC_TTY=/dev/goc_serial
 GOC_CONF=/data/goc/bt_conf.ini
 # Current HFP state (MG value) for MdMain's HU phone keys (GocPhone.java): answer/reject/end.
 HFP_STATE_FILE=$RUN/bt.hfp
+# Bluetooth music state for MdMain (GocMusic.java): "<MU> <previous MU> <uptime s of the change>
+# <number of play starts>", MU 1 not connected, 3 connected, 4 playing. The phone's own report
+# (send_ind::MU / MA / MB, from its AVRCP play status) is not enough: YouTube on an iPhone reports
+# "paused" while it keeps playing (ads, lost Now Playing info), so a phone that is streaming A2DP
+# counts as playing too. sdsdk816 logs its H5 UART receive rate every second: an SBC stream is
+# ~28 KB/s, control traffic a few bytes, and the phone suspends the stream ~3 s after a real pause.
+MUSIC_STATE_FILE=$RUN/bt.music
+BT_RX_STREAM=15000      # UART bytes/s that only an A2DP stream reaches (SCO voice is ~8 KB/s)
+BT_OUT_OK=100000        # sdsdk816 "a2dp 5s" PCM bytes/s when it plays the stream (44.1 kHz: 176400)
 
 goc_cmd() { printf 'AT#%s\r\n' "$1" > "$GOC_TTY" 2>/dev/null; }
 
@@ -431,10 +440,29 @@ goc_last_addr() { sed -n '/^\[LASTDEV\]/,/^\[/s/^addr=//p' "$GOC_CONF" 2>/dev/nu
 
 bt_phone_mode() { [ "$(getprop "$PROP_BT_PHONE" 2>/dev/null)" = "media" ] && echo media || echo all; }
 
+# Snapshot of sdsdk816's threads (tid:name:state:wchan:syscall) while the phone streams but no
+# audio comes out, to find where its player thread waits.
+bt_stall_dump() {
+    for _n in 1 2; do
+        _s=""
+        for _p in $(pidof sdsdk816); do
+            for _t in /proc/$_p/task/*; do
+                _c=$(cat "$_t/comm" 2>/dev/null)
+                _st=$(cut -d' ' -f3 "$_t/stat" 2>/dev/null)
+                _w=$(cat "$_t/wchan" 2>/dev/null)
+                _sc=$(cut -d' ' -f1 "$_t/syscall" 2>/dev/null)
+                _s="$_s ${_t##*/}:$_c:$_st:$_w:$_sc"
+            done
+        done
+        log "BT_A2DP_STALL_THREADS #$_n$_s"
+        [ "$_n" = 2 ] || sleep 1
+    done
+}
+
 start_bt_profile_watch() {
     stop_pid "$BTW_PID"; BTW_PID=""
     fifo="$RUN/btwatch.fifo"
-    rm -f "$fifo" "$HFP_STATE_FILE"   # /cache survives reboots: never leave a stale call state
+    rm -f "$fifo" "$HFP_STATE_FILE" "$MUSIC_STATE_FILE"   # /cache survives reboots: no stale state
     mkfifo -m 600 "$fifo" 2>/dev/null || return 0
     (
         k=""
@@ -446,28 +474,102 @@ start_bt_profile_watch() {
         # logcat replays its buffer first; this line marks where live events start
         /system/bin/log -t carlife-btwatch "$tag"
         armed=0 hfst=1 av=0 addr="" mode="" checked=-10 tries=0 tries_since=0 unmute_at=-10 unmute_log=-100 hf_pub=""
+        mu=1 mu_prev=1 mu_pub="" mu_starts=0
+        # rep: the phone's reported state; stream: it is sending A2DP audio (rx_n seconds in a row
+        # at stream rate, the last at uptime rx_at); out_at: last time sdsdk816 played it
+        rep=1 stream=0 stream_was=0 rx_n=0 rx_at=-100 rx_last=0 out_at=0 stall_at=0 arming=0
+        pause_cmd_at=-100 player_start_at=-100
         while IFS= read -r line; do
             want_unmute=0
+            read _bu _bi < /proc/uptime
+            now=${_bu%%.*}
             case "$line" in
-                *"$tag"*) armed=1 ;;
+                # replayed history ends here: its last music state is not a fresh change
+                # (and may lack it altogether): ask for the A2DP state, answered with send_ind::MU
+                *"$tag"*) armed=1; arming=1; rx_n=0; pause_cmd_at=-100; goc_cmd MV ;;
                 *"send_ind::MX0"*) a=${line#*send_ind::MX0}; addr=$(echo "$a" | cut -c1-12) ;;
                 *"hf connectted addr:["*) a=${line#*addr:[}; addr=$(echo "${a%%]*}" | tr -d ':') ;;
                 *"send_ind::MG"*) a=${line#*send_ind::MG}; hfst=${a%%[!0-9]*} ;;
                 *"send_ind::IA"*) hfst=1 ;;
                 *"avrcp connected"*|*"a2dp_set_configuration: codec sbc"*) av=1 ;;
-                *"gap connect event: 0"*) hfst=1; av=0 ;;
+                *"send_ind::MU"*)
+                    a=${line#*send_ind::MU}; a=${a%%[!0-9]*}
+                    if [ -n "$a" ]; then
+                        rep=$a
+                        [ "$rep" = 4 ] && pause_cmd_at=-100
+                    fi ;;
+                # IND_MUSIC_PLAYING / IND_MUSIC_STOPPED, sometimes sent without an MU line
+                *"send_ind::MA"*|*"send_ind::MB"*)
+                    a=${line#*send_ind::M}; r=${a#?}
+                    case "$r" in
+                        [A-Za-z0-9]*) ;;
+                        *) rep=3; [ "${a%"$r"}" = B ] && { rep=4; pause_cmd_at=-100; } ;;
+                    esac ;;
+                *"ON_PAUSE_MUSIC"*) pause_cmd_at=$now; rx_n=0 ;;
+                *"audio_pause a2dp"*|*"a2dp_player_stop(): succ"*) rx_n=0 ;;
+                *"gap connect event: 0"*) hfst=1; av=0; rep=1; rx_n=0; pause_cmd_at=-100 ;;
+                *"uart recv: "*)
+                    a=${line##*recv: }; a=${a%% *}; a=${a#"${a%%[!0]*}"}
+                    case "$a" in ''|*[!0-9]*) a=0 ;; esac
+                    rx_last=$a
+                    if [ "$a" -ge "$BT_RX_STREAM" ]; then rx_n=$((rx_n + 1)); rx_at=$now; else rx_n=0; fi ;;
+                *"a2dp 5s: "*)
+                    a=${line##*5s: }; a=${a%% *}
+                    case "$a" in ''|*[!0-9]*) a=0 ;; esac
+                    if [ "$a" -ge "$BT_OUT_OK" ]; then
+                        out_at=$now
+                        if [ "$armed" = 1 ] && [ "$stall_at" != 0 ]; then
+                            log "BT_A2DP_STALL_END dur=$((now - stall_at))s out=$a"
+                            stall_at=0
+                        fi
+                    elif [ "$stall_at" != 0 ]; then
+                        log "BT_A2DP_STALL out=$a byte/s"
+                    fi
+                    if [ "$armed" = 1 ] && [ "$stall_at" = 0 ] && [ "$a" -lt 165000 ] && [ $((now - player_start_at)) -ge 10 ] && [ $((now - rx_at)) -le 6 ]; then
+                        log "BT_A2DP_DIP out=$a rx=$rx_last"
+                    fi ;;
                 # Music-only: com.carsyso.bluetooth (XQBluetooth) mutes Bluetooth music (AT#VA) when
                 # the calls link drops and only unmutes for a phone it sees as connected (calls
                 # link), so the phone's stream arrives but sdsdk816 drops it ("A2dp mute!!!!").
-                *"a2dp_player_start(int, int, int): start succ"*|*"A2dp mute!!!!"*) want_unmute=1 ;;
+                *"a2dp_player_start(int, int, int): start succ"*) want_unmute=1; player_start_at=$now ;;
+                *"A2dp mute!!!!"*) want_unmute=1 ;;
             esac
             [ "$armed" = 1 ] || continue
+            # streaming: 3+ s at stream rate, the last within 3 s (a lower rate resets rx_n);
+            # never during a call (MG4/5/6), whose SCO audio also crosses the UART, and not during
+            # the phone's ~5 s silent A2DP tail right after an explicit AT#MB pause.
+            stream=0
+            case "$hfst" in 4|5|6) ;; *)
+                [ "$rep" != 1 ] && [ "$rx_n" -ge 3 ] && [ $((now - rx_at)) -le 3 ] &&
+                    [ $((now - pause_cmd_at)) -gt 6 ] && stream=1 ;;
+            esac
+            if [ "$rep" = 1 ]; then n=1; elif [ "$rep" = 4 ] || [ "$stream" = 1 ]; then n=4; else n=$rep; fi
+            [ "$n" != "$mu" ] && { mu_prev=$mu; mu=$n; }
+            # replayed history ends at the arm line: its last state is not a fresh change
+            [ "$arming" = 1 ] && { mu_prev=$mu; arming=0; }
+            if [ "$stream" = 1 ]; then
+                [ "$stream_was" = 1 ] || out_at=$now   # sdsdk816 logs its rate every 5 s
+                if [ "$stall_at" = 0 ] && [ $((now - out_at)) -ge 7 ]; then
+                    stall_at=$now
+                    log "BT_A2DP_STALL no audio out for $((now - out_at))s while the phone streams"
+                    bt_stall_dump &
+                fi
+            elif [ "$stall_at" != 0 ]; then
+                log "BT_A2DP_STALL_END dur=$((now - stall_at))s (stream stopped)"
+                stall_at=0
+            fi
+            stream_was=$stream
             if [ "$hfst" != "$hf_pub" ]; then
                 echo "$hfst" > "$HFP_STATE_FILE.tmp" 2>/dev/null && mv -f "$HFP_STATE_FILE.tmp" "$HFP_STATE_FILE"
                 hf_pub=$hfst
             fi
-            read _bu _bi < /proc/uptime
-            now=${_bu%%.*}
+            if [ "$mu" != "$mu_pub" ]; then
+                read _mu _mi < /proc/uptime
+                [ "$mu" = 4 ] && [ -n "$mu_pub" ] && mu_starts=$((mu_starts + 1))
+                echo "$mu $mu_prev $_mu $mu_starts" > "$MUSIC_STATE_FILE.tmp" 2>/dev/null && mv -f "$MUSIC_STATE_FILE.tmp" "$MUSIC_STATE_FILE"
+                [ -n "$mu_pub" ] && log "BT_MUSIC ${mu_pub} -> $mu (reported=$rep streaming=$stream)"
+                mu_pub=$mu
+            fi
             prev=$mode
             if [ $((now - checked)) -ge 2 ]; then
                 checked=$now

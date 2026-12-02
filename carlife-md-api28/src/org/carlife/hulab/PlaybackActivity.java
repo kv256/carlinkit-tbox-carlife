@@ -57,6 +57,33 @@ final class PlaybackActivity {
         synchronized(this){if(!started||token!=epoch)return;disabled=true;known=false;started=false;failedEpoch=++epoch;output=Collections.emptySet();media=Collections.emptySet();assistant=Collections.emptySet();outputActive=true;mediaActive=true;speechActive=false;assistantActive=false;try{source.close();}catch(RuntimeException ignored){}}
         listener.degraded(failedEpoch,detail);
     }
+    /** The box's Bluetooth stack (sdsdk816, running as root) plays phone music through its own
+     *  AudioTrack; it is the phone's music, not a box app. */
+    static final int BT_PLAYER_UID=0;
+    /** Whether a box app's music player (USAGE_MEDIA / UNKNOWN / GAME, not navigation, not the
+     *  Bluetooth stack's player) is active right now. Unlike mediaActive(),
+     *  notifications, alarms or ringtones that share the media lane do not count: this decides
+     *  whether there is a paused music player worth an injected MEDIA_PLAY later. */
+    static boolean musicPlayerActive(){
+        try{
+            android.content.Context ctx=null;
+            try{ctx=AndroidRuntimeContext.get();}catch(Exception ignored){}
+            AudioManager manager=ctx!=null?(AudioManager)ctx.getSystemService(android.content.Context.AUDIO_SERVICE):(AudioManager)AudioManager.class.getConstructor().newInstance();
+            Method active=AudioPlaybackConfiguration.class.getMethod("isActive"),clientUid=null;
+            try{clientUid=AudioPlaybackConfiguration.class.getMethod("getClientUid");}catch(NoSuchMethodException ignored){}
+            for(AudioPlaybackConfiguration config:manager.getActivePlaybackConfigurations()){
+                if(!((Boolean)active.invoke(config)).booleanValue())continue;
+                // USAGE_UNKNOWN is what a player without explicit attributes reports; GAME is media too.
+                int usage=config.getAudioAttributes().getUsage();
+                if(usage!=android.media.AudioAttributes.USAGE_MEDIA&&usage!=android.media.AudioAttributes.USAGE_UNKNOWN&&usage!=android.media.AudioAttributes.USAGE_GAME)continue;
+                int uid=-1;
+                if(clientUid!=null)try{uid=((Integer)clientUid.invoke(config)).intValue();}catch(Throwable ignored){}
+                if(uid==BT_PLAYER_UID||(uid>0&&AudioUsage.isNaviUid(uid)))continue;
+                return true;
+            }
+        }catch(Throwable ignored){}
+        return false;
+    }
     // When this optional platform API is unavailable, basic PCM remains usable.
     boolean outputActive(){return outputActive;}
     boolean mediaActive(){return mediaActive;}

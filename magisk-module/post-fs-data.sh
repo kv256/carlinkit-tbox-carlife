@@ -74,6 +74,21 @@ fi
 # CarLife -> CarPlay switch reset MainAiBox. Remove any .replace left by older versions.
 [ -d "$MODDIR/system/app/MainAiBox" ] && rm -rf "$MODDIR/system/app/MainAiBox" 2>/dev/null
 
+# sdsdk816 (class core, started after this stage) truncates its HCI snoop log
+# (persist.suding.bt.snoop.enable=1) on every start, and the box is usually powered again at
+# home after a drive: keep the last 3 captures worth reading (>1 MB) inside /data/goc.
+# Stay in /data/goc (same FBE policy): renaming into unencrypted /data/adb fails with EPERM.
+SNOOP=/data/goc/btsnoop.log
+if [ "$($RP -p persist.suding.bt.snoop.enable 2>/dev/null)" = "1" ] && [ -f "$SNOOP" ]; then
+    _sz=$(stat -c %s "$SNOOP" 2>/dev/null || echo 0)
+    if [ "${_sz:-0}" -gt 1048576 ]; then
+        SD=/data/goc
+        mv -f "$SD/btsnoop.2.log" "$SD/btsnoop.3.log" 2>/dev/null
+        mv -f "$SD/btsnoop.1.log" "$SD/btsnoop.2.log" 2>/dev/null
+        mv -f "$SNOOP" "$SD/btsnoop.1.log" 2>/dev/null
+    fi
+fi
+
 [ "$IS_CARLIFE" = "1" ] || exit 0
 [ -x /data/adb/carlife/carlife-daemon.sh ] || exit 0
 

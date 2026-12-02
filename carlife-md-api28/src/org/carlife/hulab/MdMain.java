@@ -37,7 +37,15 @@ public final class MdMain {
     static volatile AsyncRingLog asyncLog;
     static final Object CONSOLE_LOG_LOCK=new Object();
     static String logDirectory;
+    /** Rare control events that explain user-visible audio/key behaviour are also written to logcat
+     *  (tag CarLifeMD): the box's savelog keeps logcat across reboots in x7_Log, while md.jsonl is
+     *  rotated on every start and floods with touch events during a drive. */
+    static final java.util.Set<String> DURABLE_EVENTS=new java.util.HashSet<String>(java.util.Arrays.asList(
+        "audio_module_control","audio_pause_media","audio_hu_resume","audio_bt_pause","audio_player_pause",
+        "audio_player_play","audio_player_resume","audio_transport_selected","hu_phone_key","hu_bt_music_key",
+        "music_source","back_to_hu_sent","back_to_hu_rejected","back_to_hu_failed","goc_command_failed","connected","closed"));
     static void emitLog(String event,String json){
+        if(DURABLE_EVENTS.contains(event))try{android.util.Log.i("CarLifeMD",json);}catch(Throwable ignored){}
         AsyncRingLog logger=asyncLog;if(logger!=null){logger.offer(event,json);return;}
         synchronized(CONSOLE_LOG_LOCK){System.out.println(json);System.out.flush();}
     }
@@ -121,7 +129,7 @@ public final class MdMain {
                     BtAudioPolicy.poll(AudioUsage.current());
                 }
                 if(s!=null)s.checkInputTimeout();
-                if(s!=null){s.checkAudioRoutingChange();s.checkNativeCallAudio();s.maybeReportProgress();s.closeIfWriteStalled();}
+                if(s!=null){s.checkAudioRoutingChange();s.checkNativeCallAudio();s.checkMusicSource();s.maybeReportProgress();s.closeIfWriteStalled();}
                 try{Thread.sleep(100);}catch(InterruptedException e){break;}
             }
         }},"md-watchdog"); watchdog.setDaemon(true);watchdog.start();
@@ -291,6 +299,21 @@ public final class MdMain {
         final boolean audioRequested=!audioSource.equals("off");
         boolean audioNegotiated,audioAttempted,speechAttempted,assistantAttempted;int nextAudioLane;
         volatile boolean audioHuMuted,audioBluetooth,assistantHuStopped;long assistantStopSequence;
+        // audioHuMuted came from the HU taking music focus (MODULE_CONTROL MUSIC=0 / MEDIA_PAUSE, e.g. a
+        // head-unit phone call), and how that pause reached the player: an Android MEDIA_PAUSE, or
+        // sdsdk816 for phone Bluetooth music (GocMusic), so that the HU's MUSIC=1 on focus regain can
+        // undo exactly that pause.
+        boolean audioHuFocusPaused,audioHuPauseInjected,audioHuBtPaused,audioHuBtPauseSent;long audioHuBtPauseStarts=-1;
+        // Current music source, i.e. what HU media keys control: the one that started playing last.
+        // A box app starting while phone Bluetooth music plays pauses the phone (MB); the phone's
+        // music starting again (e.g. resumed on the phone) pauses the app (MEDIA_PAUSE).
+        static final int SOURCE_NONE=0,SOURCE_BT=1,SOURCE_APP=2;
+        int musicOwner=SOURCE_NONE;boolean appMusicWas,btMusicWas;long lastMusicCheck,btStartsSeen=-1;
+        // When the user last paused Bluetooth music with the HU's Pause key (elapsedRealtime, 0 none):
+        // a stop of the phone's music around that time is that pause, not one to undo after a call.
+        long btUserPausedAt,btUserPauseStarts=-1;
+        static final long BT_USER_PAUSE_MATCH_MS=3000;
+        static final long BT_PAUSE_WINDOW_MS=3000;
         volatile boolean audioWireActive;
         volatile boolean speechWireActive,naviWireActive,routeNavigationActive,assistantWireActive,assistantAnnounced;
         volatile Api28MicBridge micBridge;
@@ -634,6 +657,11 @@ public final class MdMain {
         synchronized void playbackChanged(long epoch,boolean newMediaStart,boolean newAssistantStart){
             if(!open||!playback.current(epoch))return;
             if(assistantHuStopped&&newAssistantStart&&playback.assistantStartSequence()>assistantStopSequence){assistantHuStopped=false;assistantAttempted=false;log("assistant_player_resume","new actual Android assistant start after explicit HU stop");}
+            // Notifications and ringtones share the media lane; only a music player ends the
+            // Bluetooth key ownership or the pending resume after a HU focus loss.
+            boolean musicStart=newMediaStart&&PlaybackActivity.musicPlayerActive();
+            if(musicStart){audioHuFocusPaused=false;audioHuPauseInjected=false;audioHuBtPaused=false;}
+            arbitrateMusic();
             if(audioHuMuted&&newMediaStart){audioHuMuted=false;audioAttempted=false;log("audio_player_resume","new Android media player start after HU mute; PCM level is not a resume signal");}
             maybeStartAudio();
             musicStatusReply();
@@ -650,20 +678,64 @@ public final class MdMain {
             log("assistant_hu_start","explicit voice START releases previous assistant playback stop");
         }
         synchronized void explicitMediaPlay(){
-            // A real Play key may resume; MUSIC=1 is only a status request.
-            audioHuMuted=false;audioAttempted=false;maybeStartAudio();musicStatusReply();
+            // A real Play key may resume; MUSIC=1 alone is only a status request (see huMusicResume).
+            audioHuMuted=false;audioHuFocusPaused=false;audioHuPauseInjected=false;audioHuBtPaused=false;audioAttempted=false;maybeStartAudio();musicStatusReply();
         }
-        synchronized void explicitMediaPause(){pauseAudio(false);}
+        synchronized void explicitMediaPause(){pauseAudio(false);audioHuFocusPaused=false;}
         synchronized void muteAudio(){pauseAudio(true);}
         private void pauseAudio(boolean injectPause){
-            boolean first=!audioHuMuted;audioHuMuted=true;audio.stop();
-            if(first){playback.rebase();if(injectPause&&audioRequested&&audioNegotiated){sink.mediaPause();}}
+            boolean first=!audioHuMuted;
+            // A music player must actually be playing, or a later MEDIA_PLAY would start an idle app.
+            boolean androidPlaying=first&&injectPause&&PlaybackActivity.musicPlayerActive();
+            audioHuMuted=true;audio.stop();
+            if(first){
+                playback.rebase();audioHuFocusPaused=injectPause;audioHuPauseInjected=false;audioHuBtPaused=false;audioHuBtPauseSent=false;audioHuBtPauseStarts=-1;
+                if(injectPause&&audioRequested&&audioNegotiated){
+                    // Bluetooth music has no Android media session: a MEDIA_PAUSE would go to another
+                    // app's media-button receiver. The phone itself may already have paused for a call.
+                    GocMusic m=GocMusic.read();boolean btPlaying=m!=null&&m.state==GocMusic.PLAYING;
+                    // A Pause key just sent (state file may not show the stop yet), or the stop that it caused.
+                    // Music that started again after the Pause key (phone, launcher card) voids it.
+                    if(btUserPausedAt>0&&m!=null&&((btPlaying&&m.changedElapsedMs>btUserPausedAt)
+                        ||(btUserPauseStarts>=0&&m.playStarts>btUserPauseStarts)))btUserPausedAt=0;
+                    boolean userPause=btUserPausedAt>0&&(android.os.SystemClock.elapsedRealtime()-btUserPausedAt<=BT_USER_PAUSE_MATCH_MS
+                        ||(!btPlaying&&m!=null&&Math.abs(m.changedElapsedMs-btUserPausedAt)<=BT_USER_PAUSE_MATCH_MS));
+                    if(userPause)btPlaying=false;
+                    // With a box app as the current source, a recent Bluetooth stop is the source
+                    // switch (arbitrateMusic), not a pause of the phone to undo after the call.
+                    if(musicOwner!=SOURCE_APP&&(btPlaying||(!userPause&&GocMusic.playingWithin(BT_PAUSE_WINDOW_MS)))){
+                        audioHuBtPaused=true;boolean sent=btPlaying&&GocPhone.send("MB");
+                        audioHuBtPauseSent=sent;audioHuBtPauseStarts=m!=null?m.playStarts:-1;
+                        logFields("audio_bt_pause","session_id",sessionId,"bt_music",GocMusic.describe(),"goc_pause_sent",sent);
+                    }else if(androidPlaying){sink.mediaPause();audioHuPauseInjected=true;}
+                }
+            }
             musicStatusReply();
+        }
+        /** HU regained music focus (MODULE_CONTROL MUSIC=1 from its informMusicResume(), sent only when it
+         *  had paused music on a focus loss): undo that pause, including the MEDIA_PAUSE it made us send
+         *  to the Android player (Bluetooth music: an AVRCP pause to the phone). A pause the user made
+         *  (Pause key) is kept, and MUSIC=1 without an earlier focus pause stays a status request. */
+        synchronized void huMusicResume(){
+            // The USB mute may already be gone (a notification sound lifts it); the pause is still ours.
+            if(!audioHuFocusPaused){musicStatusReply();return;}
+            boolean replay=audioHuPauseInjected,bt=audioHuBtPaused,btPauseSent=audioHuBtPauseSent;
+            long btPauseStarts=audioHuBtPauseStarts;
+            GocMusic m=bt?GocMusic.read():null;
+            // Still send MS if we ourselves sent MB and bt.music never recorded a fresh play start
+            // (e.g. focus returns during the phone's silent A2DP tail or before AVRCP PAUSE lands).
+            boolean btResumed=m!=null&&m.state==GocMusic.PLAYING&&(!btPauseSent||(btPauseStarts>=0&&m.playStarts>btPauseStarts));
+            audioHuMuted=false;audioHuFocusPaused=false;audioHuPauseInjected=false;audioHuBtPaused=false;audioHuBtPauseSent=false;audioHuBtPauseStarts=-1;audioAttempted=false;
+            // The phone resumes some calls' music by itself; otherwise ask sdsdk816 to play.
+            boolean btPlaySent=bt&&!btResumed&&GocPhone.send("MS");
+            if(replay)sink.mediaPlay();
+            maybeStartAudio();musicStatusReply();
+            logFields("audio_hu_resume","session_id",sessionId,"android_play_injected",replay,"bt_music_paused",bt,"bt_music",GocMusic.describe(),"goc_play_sent",btPlaySent,"media_playback_active",mediaPlaybackActive());
         }
         synchronized void resetAudio(){
             playback.close();audio.stop();if(speech!=null){speech.stop();speech.queue.clear();}if(assistant!=null){assistant.stop();assistant.queue.clear();}
             synchronized(audio.queue){audio.queue.clear();audioWireActive=false;pendingMusicStatus=null;pendingNaviStatus=null;pendingVrStatus=null;assistantWireActive=false;assistantAnnounced=false;}
-            audioNegotiated=false;audioAttempted=false;speechAttempted=false;assistantAttempted=false;assistantHuStopped=false;assistantStopSequence=0;nextAudioLane=0;audioHuMuted=false;audioBluetooth=false;speechWireActive=false;naviWireActive=false;routeNavigationActive=false;
+            audioNegotiated=false;audioAttempted=false;speechAttempted=false;assistantAttempted=false;assistantHuStopped=false;assistantStopSequence=0;nextAudioLane=0;audioHuMuted=false;audioHuFocusPaused=false;audioHuPauseInjected=false;audioHuBtPaused=false;audioHuBtPauseSent=false;audioHuBtPauseStarts=-1;musicOwner=SOURCE_NONE;appMusicWas=false;btMusicWas=false;btStartsSeen=-1;btUserPausedAt=0;audioBluetooth=false;speechWireActive=false;naviWireActive=false;routeNavigationActive=false;
         }
         void musicStatusReply(){synchronized(audio.queue){pendingMusicStatus=new MusicStatus(audio.queue.epoch(),audioWireActive&&!audioHuMuted&&!audioBluetooth&&mediaPlaybackActive());}wake();}
         void naviStatusReply(){synchronized(audio.queue){pendingNaviStatus=new MusicStatus(audio.queue.epoch(),speechWireActive||routeNavigationActive);}wake();}
@@ -713,8 +785,7 @@ public final class MdMain {
             Proto.requireInts(fields,1,2);int module=Proto.number(fields,1,-1),status=Proto.number(fields,2,-1);
             if(module==2&&(status==0||status==1)){naviStatusReply();return;}
             if(module!=3||!(status==0||status==1)){log("audio_module_control","unsupported module/status "+module+"/"+status);return;}
-            if(status==0)muteAudio(); // status=1 asks for actual state, not autoplay.
-            musicStatusReply();
+            if(status==0)muteAudio();else huMusicResume();
             logFields("audio_module_control","session_id",sessionId,"music_requested",status==1,"source_enabled",audioRequested,"bluetooth_audio_selected",audioBluetooth);
         }
         void audioFeatureConfig(byte[] payload){
@@ -985,6 +1056,59 @@ public final class MdMain {
             }});
         }
         void checkInputTimeout(){if(!transport.isNativeUsb())sink.cancelIfIdle();}
+        void checkMusicSource(){
+            long now=SystemClock.uptimeMillis();if(now-lastMusicCheck<300)return;lastMusicCheck=now;
+            arbitrateMusic();
+        }
+        /** Only one music source plays: the one that started last wins (see musicOwner). */
+        synchronized void arbitrateMusic(){
+            if(!open)return;
+            boolean app=PlaybackActivity.musicPlayerActive();
+            GocMusic m=GocMusic.read();
+            boolean bt=m!=null&&m.state==GocMusic.PLAYING,connected=m!=null&&m.state>=GocMusic.CONNECTED;
+            // playStarts also catches a stop and restart of the phone's music between two checks.
+            boolean appStarted=app&&!appMusicWas,btStarted=bt&&(!btMusicWas||(btStartsSeen>=0&&m.playStarts>btStartsSeen));
+            appMusicWas=app;btMusicWas=bt;if(m!=null)btStartsSeen=m.playStarts;
+            if(appStarted&&btStarted){
+                // Both seen starting at once (e.g. at session start): Bluetooth is the newer one
+                // if its state changed just now, else the app is.
+                if(SystemClock.elapsedRealtime()-m.changedElapsedMs<=1000)appStarted=false;else btStarted=false;
+            }
+            // The newly started source replaces any pending HU resume of the other one.
+            if(appStarted)audioHuBtPaused=false;
+            if(btStarted)audioHuPauseInjected=false;
+            if(appStarted){
+                musicOwner=SOURCE_APP;
+                if(bt){boolean sent=GocPhone.send("MB");logFields("music_source","session_id",sessionId,"source","app","paused","bluetooth","goc_pause_sent",sent);}
+            }else if(btStarted){
+                musicOwner=SOURCE_BT;
+                if(app){sink.mediaPause();logFields("music_source","session_id",sessionId,"source","bluetooth","paused","app");}
+            }
+            if(!connected&&musicOwner==SOURCE_BT)musicOwner=SOURCE_NONE;
+        }
+        /** HU media transport keys go to sdsdk816 while phone Bluetooth music is the current source
+         *  (see musicOwner), is paused by the HU's focus loss, or plays with no source chosen yet:
+         *  as Android keys they would reach another app (see GocMusic). */
+        synchronized boolean btMusicKey(int key){
+            String command=GocMusic.commandForKey(key);
+            if(command==null)return false;
+            GocMusic m=GocMusic.read();
+            boolean connected=m!=null&&m.state>=GocMusic.CONNECTED,playing=m!=null&&m.state==GocMusic.PLAYING;
+            if(!connected){if(musicOwner==SOURCE_BT)musicOwner=SOURCE_NONE;audioHuBtPaused=false;return false;}
+            if(musicOwner!=SOURCE_BT&&!audioHuBtPaused&&!(musicOwner==SOURCE_NONE&&playing))return false;
+            boolean sent=GocPhone.send(command);
+            musicOwner=SOURCE_BT;
+            if(key==0x1f){btUserPausedAt=0;explicitMediaPlay();} // clears any HU mute and pending HU resume
+            else if(key==0x20){
+                btUserPausedAt=android.os.SystemClock.elapsedRealtime();btUserPauseStarts=m==null?-1:m.playStarts;
+                // An explicit pause wins over the HU's resume after a call: its MUSIC=1 still lifts the
+                // USB mute, but no longer restarts playback. USB audio is not muted here (MB stops
+                // the Bluetooth stream itself, and a resume from the phone must be heard).
+                audioHuBtPaused=false;audioHuPauseInjected=false;
+            }
+            logFields("hu_bt_music_key","session_id",sessionId,"carlife_key",key,"bt_music",m==null?"unknown":m.state+"<-"+m.previous,"goc_command",command,"sent",sent);
+            return true;
+        }
         /** HU phone keys -> sdsdk816 answer / reject / end (see GocPhone). */
         void phoneKey(int key){
             int state=GocPhone.hfpState();
@@ -1013,6 +1137,7 @@ public final class MdMain {
                     return;
                 }
                 if(GocPhone.isPhoneKey(key)){phoneKey(key);return;}
+                if(btMusicKey(key))return;
                 boolean handled=false;
                 if(androidKeyCodeForCarLife(key)>=0){sink.hardkey(key);handled=true;}
                 if(handled){if(key==0x1f)explicitMediaPlay();else if(key==0x20)explicitMediaPause();}
@@ -1176,9 +1301,11 @@ public final class MdMain {
         }
         synchronized void cancelIfIdle(){if(state.last!=null&&SystemClock.uptimeMillis()-state.last.timeMs>3000){log("touch_timeout","no input update for3s; CANCEL all pointers");cancel();ignoreUntilDown=true;}}
         synchronized void back(){hardkey(14);}
-        synchronized void mediaPause(){
-            try{long t=SystemClock.uptimeMillis();boolean down=event(new KeyEvent(t,t,KeyEvent.ACTION_DOWN,127,0),sourceDisplayId);boolean up=event(new KeyEvent(t,SystemClock.uptimeMillis(),KeyEvent.ACTION_UP,127,0),sourceDisplayId);logFields("audio_player_pause","android_key",127,"accepted",down&&up);}
-            catch(RuntimeException e){logFields("audio_player_pause","android_key",127,"accepted",false,"error",e.toString());}
+        synchronized void mediaPause(){mediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE,"audio_player_pause");}
+        synchronized void mediaPlay(){mediaKey(KeyEvent.KEYCODE_MEDIA_PLAY,"audio_player_play");}
+        private void mediaKey(int code,String event){
+            try{logFields(event,"android_key",code,"accepted",pressAndroidKey(code));}
+            catch(RuntimeException e){logFields(event,"android_key",code,"accepted",false,"error",e.toString());}
         }
         boolean pressAndroidKey(int androidKey){long t=SystemClock.uptimeMillis();boolean down=event(new KeyEvent(t,t,KeyEvent.ACTION_DOWN,androidKey,0),sourceDisplayId);boolean up=event(new KeyEvent(t,SystemClock.uptimeMillis(),KeyEvent.ACTION_UP,androidKey,0),sourceDisplayId);return down&&up;}
         // WAKEUP is idempotent; POWER would turn an already visible display off.

@@ -150,6 +150,14 @@ public final class VdInputBridge {
     // while playing (0 = unknown). Lets the launcher extrapolate without re-anchoring stale values.
     private static volatile long btPosAtMs = 0L;
     private static volatile long btDurMs = 0L;
+    // A phone that streams A2DP is playing whatever it reports: YouTube on an iPhone reports
+    // "paused" ([MA]) while it keeps playing. sdsdk816 logs its H5 UART receive rate every second
+    // ("uart recv: N byte/s"); an SBC stream is ~28 KB/s, and a phone suspends it ~3 s after a real
+    // pause. Same rule as carlife-daemon.sh: 3 s in a row at stream rate, the last within 3 s.
+    private static final int BT_RX_STREAM = 15000;
+    private static volatile int btRxRun = 0;
+    private static volatile long btRxAtMs = 0L;
+    private static volatile long btStreamPosAtMs = 0L;
 
     public static void main(String[] args) {
         Looper.prepareMainLooper();
@@ -233,7 +241,7 @@ public final class VdInputBridge {
                         // Omit -T 1 so we replay boot history and immediately learn current MU/MY state
                         proc = new ProcessBuilder(
                             "/system/bin/logcat", "-v", "raw",
-                            "-s", "BTRead:D", "BTMusicManager2:D"
+                            "-s", "BTRead:D", "BTMusicManager2:D", "sd:D"
                         ).redirectErrorStream(true).start();
                         br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
                         String line;
@@ -256,6 +264,21 @@ public final class VdInputBridge {
 
     private static void parseBtLogLine(String line) {
         if (line == null || line.isEmpty()) return;
+        int rx = line.indexOf("uart recv: ");
+        if (rx >= 0) {
+            int i = rx + 11, v = 0;
+            while (i < line.length() && Character.isDigit(line.charAt(i)) && v < 100000000) {
+                v = v * 10 + (line.charAt(i++) - '0');
+            }
+            if (v >= BT_RX_STREAM) {
+                btRxRun = btRxRun + 1;
+                btRxAtMs = SystemClock.elapsedRealtime();
+            } else {
+                btRxRun = 0;
+            }
+            return;
+        }
+        if (line.indexOf('[') < 0 && line.indexOf("a2dp") < 0) return; // other sdsdk816 lines
         int newState = -99;
         if (line.contains("[MU0]") || line.contains("[MU1]") || line.contains("[MU2]")
             || line.contains("[MY]") || line.contains("a2dp连接状态: 0")) {
@@ -1120,15 +1143,30 @@ public final class VdInputBridge {
                         }
                     }
                     if (reply != null) {
+                        int st = btA2dpState;
+                        long posAt = btPosAtMs;
+                        long nowEr = SystemClock.elapsedRealtime();
+                        if (st == BT_STATE_PAUSED && btRxRun >= 3 && nowEr - btRxAtMs <= 3000L) {
+                            st = BT_STATE_PLAYING;
+                            // the reported pause froze the position: without fresh [MT] updates
+                            // (none while YouTube shows an ad) let it advance from the moment the
+                            // stream was seen, not from when it froze (a jump)
+                            if (posAt > 0L && nowEr - posAt > 2500L) {
+                                if (btStreamPosAtMs < posAt) btStreamPosAtMs = nowEr;
+                                posAt = btStreamPosAtMs;
+                            }
+                        } else {
+                            btStreamPosAtMs = 0L;
+                        }
                         reply.writeNoException();
-                        reply.writeInt(btA2dpState);
+                        reply.writeInt(st);
                         reply.writeLong(btLastEventMs);
                         reply.writeString(btTitle);
                         reply.writeString(btArtist);
                         reply.writeString(btAlbum);
                         reply.writeLong(btPosMs);
                         reply.writeLong(btDurMs);
-                        reply.writeLong(btPosAtMs); // appended: older clients stop reading before it
+                        reply.writeLong(posAt); // appended: older clients stop reading before it
                     }
                     return true;
                 } else if (code == TX_SWITCH_DPI) {
