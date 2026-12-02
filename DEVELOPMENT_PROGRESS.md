@@ -40,6 +40,7 @@
 | 音源仲裁 | 手机蓝牙音乐与盒子 App 同时播放时车机键控制对象不明 | 后开始播放的音源胜出：App 开播时蓝牙在播 → `AT#MB` 暂停手机，车机键发给 App；手机恢复播放时 App 在播 → 注入 `MEDIA_PAUSE` 暂停 App，车机键发给蓝牙。`sdsdk816`（uid 0）自己的 AudioTrack 不算 App。日志 `music_source` | 🟡 已部署（11-27），待车测 |
 | 蓝牙音乐卡顿 | 11-30 车测 YouTube 断声 5–15 s（`uart recv` 正常、`a2dp 5s` 归零）；12-01/12-02 车测 Apple Music / YouTube 出现 150 ms–1.2 s 短卡顿 | 12-01/12-02 车测日志显示 `uart recv` 先跌至 9–20 KB/s 随后出现 31–32 KB/s 补发脉冲，导致 85 ms 的 `AudioTrack` 缓冲欠载；12-02 将手机贴近盒子后后半程 22 分钟零卡顿、波动显著降低，指向射频/空口丢包。另查出 `post-fs-data.sh` 轮转 `btsnoop.log` 跨 FBE 目录 `mv` 报 `EPERM` 静默失败：已改为在 `/data/goc/` 原地轮转为 `btsnoop.1..3.log`；`carlife-daemon.sh` 新增 `BT_A2DP_DIP` 捕获 <7 s 的播放中跌落，继续配合 `BT_A2DP_STALL*` 采集 | 🔍 采集中（12-02 修复轮转与短卡顿日志） |
 | 蓝牙音质（SBC Bitpool） | `btsnoop.log` 发现原厂 `sdsdk816` 没开 AAC（无 AAC 解码器）且硬编码把 SBC `Max Bitpool` 压到 32（212 kbps），低于 A2DP 中档 | 新增 `scripts/patch_sdsdk816.py` 补丁 5 处 `0x20 -> 0x35`（1 处 Sink SEP 注册 `0x53dd6..0x53de7` + 4 处 `app_a2dp_connect` 首选配置 `0x53f4a/53f7a/53faa/53fda`），将 SBC 上限提至 **Bitpool 53（328 kbps）**，经 Magisk 模块挂载 `/system/bin/sdsdk816`（原厂二进制不入库、不动 `/system` 分区）。家中实测主/被动连接均协商为 `bitpool=53`（119 B/帧，328.0 kbps），`uart recv` 42–44 KB/s、`a2dp 5s` 177 KB/s 无报错 | 🏠 家中通过，待车测稳定性 |
+| 虚拟屏 PiP 软重启黑屏 | 视频 App（如 YouTube）在 16:9 虚拟屏内触发画中画（`mode=pinned`）时，踩中 Android 9 `ActivityStackSupervisor.findStackBehind` Bug 导致 `system_server` 软重启；软重启后旧 `VdInputBridge` 仍持有失效 Binder，`AppViewportManager` 未重试导致中间黑屏 | 1）`VdInputBridge.launchComponent` 启动第三方应用前自动执行 `appops set <pkg> PICTURE_IN_PICTURE ignore`（每包每开机一次，不影响后台音频），从源头阻断 `mode=pinned` 崩溃；2）`VdInputBridge` 监听 `activity` Binder 死亡自动退出，`tbox_vd_input.sh` 等 `activity` 就绪后重拉；3）`AppViewportManager` 监听 `tbox_vd_bridge` 死亡及 `dispId <= 0` 自动重绑恢复虚拟屏 | 🏠 家中通过，已部署 |
 | 卡片状态 | 有声音但音乐卡片显示暂停 | YouTube 会在继续播放时报 AVRCP「暂停」（广告、Now Playing 信息丢失）。daemon（`bt.music`，供 MdMain 仲裁）和 VdInputBridge（卡片）改为：手机报播放，**或**串口连续 3 s 收到 A2DP 码流，都算播放；状态变化记 `BT_MUSIC a -> b` | 🟡 已部署，待车测 |
 | CarPlay 恢复 | 开机完成后才恢复时，`MainService` 未启动，SDK 客户端只绑定一次，实测 6 个只剩 1 个 | 兜底路径补启动 `MainService` 并重启各 `MainSDKService`（实测 5 个系统客户端恢复，launcher 的次要数据源需再重启一次） | 🏠 已部署 |
 | 切换 App | 重启前应先隐藏 / 取消隐藏 | TboxUsbSwitch 切模式命令加入 `pm hide` / `pm unhide`（命令已在盒子实测，6 个客户端全部恢复） | 🟡 随 v1.7 已部署 |
@@ -80,7 +81,7 @@ Codex 复审（`codex review --uncommitted`）：无问题。
 
 ## 3. 盒子部署状态
 
-**2026-12-02 23:28 部署（当前）**，备份于 `/data/adb/carlife/pre-btfix.bak/`。`carlife-md-api28.jar`、`carlife-daemon.sh` 已热重启生效；补丁版 `sdsdk816`（Bitpool 32→53）已写入 Magisk 模块并内存 bind-mount 重启生效；`post-fs-data.sh` 下次开机生效。当前模式 CarLife，`persist.suding.bt.snoop.enable=1`，`fps=30`。
+**2026-12-03 00:35 部署（当前）**，备份于 `/data/adb/carlife/pre-btfix.bak/` 与 `/data/adb/carlife/pre-pipfix.bak/`。`carlife-md-api28.jar`、`carlife-daemon.sh`、补丁版 `sdsdk816`（Bitpool 32→53）、`TboxCarLauncher.apk`、`VdInputBridge` 均已热生效；`post-fs-data.sh` 与 `tbox_vd_input.sh` 下次开机完整走通。当前模式 CarLife，`persist.suding.bt.snoop.enable=1`，`fps=30`。
 
 | 文件 | SHA-256 |
 | --- | --- |
@@ -88,7 +89,8 @@ Codex 复审（`codex review --uncommitted`）：无问题。
 | `/data/adb/carlife/carlife-daemon.sh` | `0e9b774e7ef4aec730d2b191dd2be73e66c3a2035fcbfe54f5295dbfde3611c0` |
 | `/data/adb/modules/tbox_carlife/post-fs-data.sh` | `3b4bcd4be939ff6a1d1e32d13df1cf86841e1188d1d5b8c685be45a39a277ab6` |
 | `/data/adb/modules/tbox_carlife/system/bin/sdsdk816` | `b3f60737cacf421218098acd16788cdea6385407c9cf6276633e0ca93da9e0c1` |
-| `…/priv-app/TboxCarLauncher/TboxCarLauncher.apk` | `567737bdd24e1c13ca51ff82bc6c6e4b72583927e7cae4f3dfc98fd4dd8c1c3d` |
+| `/data/adb/service.d/tbox_vd_input.sh` | `58dc4f23e0c737e09d1488bd213bab4951b823f5a644bb76361961ea3ede90e3` |
+| `…/priv-app/TboxCarLauncher/TboxCarLauncher.apk` | `e6322f3ec24c54a305595263852ce28326d5940569058d1a7bc564d08cc74b81` |
 
 此前 **2026-11-30 23:18** 部署备份于 `/data/adb/carlife/pre-btstream.bak/`。
 

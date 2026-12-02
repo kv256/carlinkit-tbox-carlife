@@ -200,6 +200,24 @@ public final class AppViewportManager {
         }
     }
 
+    private final IBinder.DeathRecipient bridgeDeathRecipient = new IBinder.DeathRecipient() {
+        @Override
+        public void binderDied() {
+            Log.w(TAG, "tbox_vd_bridge died; scheduling surface reattach");
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    bridgeBinder = null;
+                    ready = false;
+                    virtualDisplayId = -1;
+                    syncTouchProxy(true);
+                    mainHandler.removeCallbacks(retryBindRunnable);
+                    mainHandler.postDelayed(retryBindRunnable, 800L);
+                }
+            });
+        }
+    };
+
     private IBinder getBridge() {
         IBinder b = bridgeBinder;
         if (b != null && b.isBinderAlive()) return b;
@@ -207,6 +225,9 @@ public final class AppViewportManager {
             if (mGetService != null) {
                 b = (IBinder) mGetService.invoke(null, VdInputBridge.SERVICE_NAME);
                 if (b != null && b.isBinderAlive()) {
+                    try {
+                        b.linkToDeath(bridgeDeathRecipient, 0);
+                    } catch (Throwable ignored) {}
                     bridgeBinder = b;
                     return b;
                 }
@@ -367,10 +388,19 @@ public final class AppViewportManager {
                         }
                     });
                 }
+            } else {
+                Log.w(TAG, "TX_ATTACH_SURFACE returned dispId=" + dispId + ", retrying in 1000ms");
+                bridgeBinder = null;
+                ready = false;
+                virtualDisplayId = -1;
+                mainHandler.removeCallbacks(retryBindRunnable);
+                mainHandler.postDelayed(retryBindRunnable, 1000L);
             }
         } catch (Throwable t) {
             Log.e(TAG, "TX_ATTACH_SURFACE failed", t);
             bridgeBinder = null;
+            ready = false;
+            virtualDisplayId = -1;
             mainHandler.removeCallbacks(retryBindRunnable);
             mainHandler.postDelayed(retryBindRunnable, 1000L);
         } finally {

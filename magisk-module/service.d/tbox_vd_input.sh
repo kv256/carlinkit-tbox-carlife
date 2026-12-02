@@ -147,13 +147,15 @@
   ) &
 
   while true; do
-    APK="$(pm path com.tbox.carlauncher 2>/dev/null | head -n 1 | sed 's/^package://')"
-    if [ -z "$APK" ] || [ ! -f "$APK" ]; then
-      APK="/system/priv-app/TboxCarLauncher/TboxCarLauncher.apk"
-    fi
-    if [ -f "$APK" ]; then
-      if ! ps -ef | grep -q "[c]om.tbox.carlauncher.VdInputBridge"; then
-        su 1000 -c "CLASSPATH=$APK /system/bin/app_process /system/bin com.tbox.carlauncher.VdInputBridge" >/dev/null 2>&1
+    if service check activity 2>/dev/null | grep -q "found"; then
+      APK="$(pm path com.tbox.carlauncher 2>/dev/null | head -n 1 | sed 's/^package://')"
+      if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+        APK="/system/priv-app/TboxCarLauncher/TboxCarLauncher.apk"
+      fi
+      if [ -f "$APK" ]; then
+        if ! ps -ef | grep -q "[c]om.tbox.carlauncher.VdInputBridge"; then
+          su 1000 -c "CLASSPATH=$APK /system/bin/app_process /system/bin com.tbox.carlauncher.VdInputBridge" >/dev/null 2>&1
+        fi
       fi
     fi
     sleep 2

@@ -136,6 +136,8 @@ public final class VdInputBridge {
     private static Object inputForwarder;
     private static int allowedLauncherUid = -1;
     private static final ExecutorService cmdExecutor = Executors.newSingleThreadExecutor();
+    // Packages already suppressed from entering PiP (mode=pinned) on this boot.
+    private static final Set<String> pipBlockedPkgs = new HashSet<String>();
 
     // Real-time BT A2DP state & metadata tracked directly from sdsdk816 / XQBluetooth serial AT logs
     private static final Object btWriteLock = new Object();
@@ -201,6 +203,25 @@ public final class VdInputBridge {
             Method mGetService = ActivityManager.class.getDeclaredMethod("getService");
             mGetService.setAccessible(true);
             iActivityManager = (IActivityManager) mGetService.invoke(null);
+
+            // Exit immediately if system_server soft-reboots so tbox_vd_input.sh respawns us
+            // against the fresh DisplayManager / ActivityManager instead of keeping dead binders.
+            if (iActivityManager != null) {
+                IBinder amBinder = null;
+                try {
+                    Class<?> sm = Class.forName("android.os.ServiceManager");
+                    amBinder = (IBinder) sm.getMethod("getService", String.class).invoke(null, "activity");
+                } catch (Throwable ignored) {}
+                if (amBinder != null) {
+                    amBinder.linkToDeath(new IBinder.DeathRecipient() {
+                        @Override
+                        public void binderDied() {
+                            Log.w(TAG, "system_server (activity) died; exiting for clean respawn");
+                            System.exit(1);
+                        }
+                    }, 0);
+                }
+            }
 
             try {
                 Class<?> siCls = Class.forName("android.app.ActivityManager$StackInfo");
@@ -670,6 +691,39 @@ public final class VdInputBridge {
         }
     }
 
+    /**
+     * Suppresses Picture-in-Picture (mode=pinned) for apps launched inside the VirtualDisplay.
+     * Android 9's ActivityStackSupervisor.findStackBehind() throws IllegalStateException and
+     * crashes system_server if a pinned stack ends up alone on Display 0 during VD transitions.
+     * Blocking PICTURE_IN_PICTURE keeps normal background audio playback unaffected.
+     */
+    private static void suppressPipForComponent(String component) {
+        if (component == null || component.isEmpty()) return;
+        int slash = component.indexOf('/');
+        String pkg = slash > 0 ? component.substring(0, slash) : component;
+        if (pkg.isEmpty() || "com.tbox.carlauncher".equals(pkg)
+                || pkg.startsWith("com.android.") || "android".equals(pkg)) {
+            return;
+        }
+        synchronized (pipBlockedPkgs) {
+            if (pipBlockedPkgs.contains(pkg)) return;
+        }
+        try {
+            Process p = new ProcessBuilder(
+                "/system/bin/appops", "set", pkg, "PICTURE_IN_PICTURE", "ignore"
+            ).redirectErrorStream(true).start();
+            int rc = p.waitFor();
+            if (rc == 0) {
+                synchronized (pipBlockedPkgs) {
+                    pipBlockedPkgs.add(pkg);
+                }
+                Log.i(TAG, "Suppressed PICTURE_IN_PICTURE for VD app: " + pkg);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "suppressPipForComponent failed: " + pkg, t);
+        }
+    }
+
     private static void launchComponent(final String component) {
         final int dispId;
         synchronized (VdInputBridge.class) {
@@ -680,6 +734,7 @@ public final class VdInputBridge {
             @Override
             public void run() {
                 try {
+                    suppressPipForComponent(component);
                     Log.i(TAG, "Launching " + component + " on display " + dispId);
                     Process p = new ProcessBuilder(
                         "/system/bin/am", "start",
