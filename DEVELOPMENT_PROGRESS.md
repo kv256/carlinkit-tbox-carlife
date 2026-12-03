@@ -38,8 +38,9 @@
 | 设备未激活 | Round 7 的 `pm disable-user` 拦不住 persistent 应用：MainAiBox 开机仍以 `added application` 启动并弹 Toast | 改用 `pm hide`；`tbox_vd_input.sh` 迁移旧标记，隐藏当次开机用 appops 屏蔽 Toast | ✅ 车上确认不再显示 |
 | 通话后无声 | 车机蓝牙通话挂断后，蓝牙音乐不自动恢复（手动恢复有声） | 车机失去 / 重新获得媒体焦点时发 `MODULE_CONTROL` MUSIC=0 / MUSIC=1。改为在蓝牙音乐在播（或 3 s 内刚停）时用 goc `AT#MB` / `AT#MS`，车机媒体键在蓝牙音乐播放时也走 goc（`hu_bt_music_key`）。12-02 车测发现失去焦点 3–8 s 内快速恢复时偶发 `goc_play_sent=false`：因 `AT#MB` 后手机仍持续发约 5 s 静音 A2DP 尾流且 `audio_pause a2dp` 未清 `rx_n`，`bt.music` 仍滞留为 4。现 `carlife-daemon.sh` 在 `ON_PAUSE_MUSIC` 后 6 s 抑制 `stream=1` 并在 `audio_pause a2dp` / `a2dp_player_stop` / 断链时清 `rx_n`；`MdMain` 记下 `AT#MB` 时刻的 `playStarts`，恢复时未观测到新起播即发 `AT#MS` | 🟡 已部署（12-02），待车测 |
 | 音源仲裁 | 手机蓝牙音乐与盒子 App 同时播放时车机键控制对象不明 | 后开始播放的音源胜出：App 开播时蓝牙在播 → `AT#MB` 暂停手机，车机键发给 App；手机恢复播放时 App 在播 → 注入 `MEDIA_PAUSE` 暂停 App，车机键发给蓝牙。`sdsdk816`（uid 0）自己的 AudioTrack 不算 App。日志 `music_source` | 🟡 已部署（11-27），待车测 |
-| 蓝牙音乐卡顿 | 11-30 车测 YouTube 断声 5–15 s（`uart recv` 正常、`a2dp 5s` 归零）；12-01/12-02 车测 Apple Music / YouTube 出现 150 ms–1.2 s 短卡顿 | 12-01/12-02 车测日志显示 `uart recv` 先跌至 9–20 KB/s 随后出现 31–32 KB/s 补发脉冲，导致 85 ms 的 `AudioTrack` 缓冲欠载；12-02 将手机贴近盒子后后半程 22 分钟零卡顿、波动显著降低，指向射频/空口丢包。另查出 `post-fs-data.sh` 轮转 `btsnoop.log` 跨 FBE 目录 `mv` 报 `EPERM` 静默失败：已改为在 `/data/goc/` 原地轮转为 `btsnoop.1..3.log`；`carlife-daemon.sh` 新增 `BT_A2DP_DIP` 捕获 <7 s 的播放中跌落，继续配合 `BT_A2DP_STALL*` 采集 | 🔍 采集中（12-02 修复轮转与短卡顿日志） |
-| 蓝牙音质（SBC Bitpool） | `btsnoop.log` 发现原厂 `sdsdk816` 没开 AAC（无 AAC 解码器）且硬编码把 SBC `Max Bitpool` 压到 32（212 kbps），低于 A2DP 中档 | 新增 `scripts/patch_sdsdk816.py` 补丁 5 处 `0x20 -> 0x35`（1 处 Sink SEP 注册 `0x53dd6..0x53de7` + 4 处 `app_a2dp_connect` 首选配置 `0x53f4a/53f7a/53faa/53fda`），将 SBC 上限提至 **Bitpool 53（328 kbps）**，经 Magisk 模块挂载 `/system/bin/sdsdk816`（原厂二进制不入库、不动 `/system` 分区）。家中实测主/被动连接均协商为 `bitpool=53`（119 B/帧，328.0 kbps），`uart recv` 42–44 KB/s、`a2dp 5s` 177 KB/s 无报错 | 🏠 家中通过，待车测稳定性 |
+| 蓝牙音乐卡顿 | 11-30 车测 YouTube 断声 5–15 s；12-01/12-02 车测短卡顿；12-03 车测 `btsnoop.1.log`（35.5 MB）显示 `09:47–09:59` 出现 145 次 >85 ms 包间隔（140 次在 85–120 ms，其中 `09:47–09:54` 零丢包但有 67 次 85–118 ms 抖动） | 12-02 修复 `/data/goc/btsnoop.1..3.log` 同目录轮转并加 `BT_A2DP_DIP`。12-03 反汇编 `sdsdk816` `a2dp_player_start` 发现原厂 Bug：算了 `frame_count*6` 却未写回栈变量，实际传给 `AudioTrack` 仍只有 1×（3536 帧 ≈ 80 ms），扛不住 85–120 ms 正常空口抖动。扩展 `scripts/patch_sdsdk816.py`（`--buf-mult 4`）将 `AudioTrack` 缓冲扩大为 **4×（14,144 帧 ≈ 320 ms）**，保持 Bitpool 53（328 kbps）不降音质 | 🟡 已部署（12-03），待车测 |
+| 蓝牙音质（SBC Bitpool） | `btsnoop.log` 发现原厂 `sdsdk816` 没开 AAC（无 AAC 解码器）且硬编码把 SBC `Max Bitpool` 压到 32（212 kbps），低于 A2DP 中档 | `scripts/patch_sdsdk816.py` 补丁 5 处 `0x20 -> 0x35`（Bitpool 53 / 328 kbps）+ `0xead96..0xead9b` 将 `AudioTrack` 缓冲扩至 4×（320 ms），经 Magisk 模块挂载 `/system/bin/sdsdk816`（原厂二进制不入库、不动 `/system` 分区）。12-03 实车 `btsnoop.1.log` 已确认全程协商 `bitpool=53`（328 kbps），本次叠加 4× 缓冲待复测 | 🟡 已部署（12-03），待车测 |
+| YouTube 播放卡死 | 12-03 车测 ReVanced YouTube 播约 1 分钟偶发 `HTTP 403`（默认伪装客户端 `ANDROID_REEL_NO_AUTH` 报 45 次 400），回退 `NuPlayer` 后高通私有 `MM_OSAL`（`Mpeg4File`）在读失败时陷入无限死循环，每秒狂刷 3,500 行日志（每 3 分钟 52 MB）长达 15 分钟 | 1）将 ReVanced YouTube / YouTube Music 的 `Spoof video streams` 切换为 `ANDROID_VR_1_43_32`；2）在 `magisk-module/system.prop` 设 `vendor.mm.enable.qcom_parser=1047807`（关闭 bit 8/9 `3GP/MP4/3G2`），改走 Android 原生 `MPEG4Extractor`，彻底根除 `MM_OSAL` 死循环 | 🟡 已部署（12-03），待车测 |
 | 虚拟屏 PiP 软重启黑屏 | 视频 App（如 YouTube）在 16:9 虚拟屏内触发画中画（`mode=pinned`）时，踩中 Android 9 `ActivityStackSupervisor.findStackBehind` Bug 导致 `system_server` 软重启；软重启后旧 `VdInputBridge` 仍持有失效 Binder，`AppViewportManager` 未重试导致中间黑屏 | 1）`VdInputBridge.launchComponent` 启动第三方应用前自动执行 `appops set <pkg> PICTURE_IN_PICTURE ignore`（每包每开机一次，不影响后台音频），从源头阻断 `mode=pinned` 崩溃；2）`VdInputBridge` 监听 `activity` Binder 死亡自动退出，`tbox_vd_input.sh` 等 `activity` 就绪后重拉；3）`AppViewportManager` 监听 `tbox_vd_bridge` 死亡及 `dispId <= 0` 自动重绑恢复虚拟屏 | 🏠 家中通过，已部署 |
 | 卡片状态 | 有声音但音乐卡片显示暂停 | YouTube 会在继续播放时报 AVRCP「暂停」（广告、Now Playing 信息丢失）。daemon（`bt.music`，供 MdMain 仲裁）和 VdInputBridge（卡片）改为：手机报播放，**或**串口连续 3 s 收到 A2DP 码流，都算播放；状态变化记 `BT_MUSIC a -> b` | 🟡 已部署，待车测 |
 | CarPlay 恢复 | 开机完成后才恢复时，`MainService` 未启动，SDK 客户端只绑定一次，实测 6 个只剩 1 个 | 兜底路径补启动 `MainService` 并重启各 `MainSDKService`（实测 5 个系统客户端恢复，launcher 的次要数据源需再重启一次） | 🏠 已部署 |
@@ -81,14 +82,15 @@ Codex 复审（`codex review --uncommitted`）：无问题。
 
 ## 3. 盒子部署状态
 
-**2026-12-03 00:35 部署（当前）**，备份于 `/data/adb/carlife/pre-btfix.bak/` 与 `/data/adb/carlife/pre-pipfix.bak/`。`carlife-md-api28.jar`、`carlife-daemon.sh`、补丁版 `sdsdk816`（Bitpool 32→53）、`TboxCarLauncher.apk`、`VdInputBridge` 均已热生效；`post-fs-data.sh` 与 `tbox_vd_input.sh` 下次开机完整走通。当前模式 CarLife，`persist.suding.bt.snoop.enable=1`，`fps=30`。
+**2026-12-03 16:59 部署（当前）**，备份于 `/data/adb/carlife/pre-atbuf.bak/`（先前备份在 `pre-btfix.bak/`、`pre-pipfix.bak/`）。新版 `sdsdk816`（Bitpool 53 + AudioTrack 4× 缓冲 320 ms）、`vendor.mm.enable.qcom_parser=1047807`、ReVanced `ANDROID_VR_1_43_32` 均已热生效。当前模式 CarLife，`persist.suding.bt.snoop.enable=1`，`fps=30`。
 
 | 文件 | SHA-256 |
 | --- | --- |
 | `/data/adb/carlife/carlife-md-api28.jar` | `aadae23fc2d87ce16ddf83cb69ac925b9c4b1da80402fb9f1389a74268597993` |
 | `/data/adb/carlife/carlife-daemon.sh` | `0e9b774e7ef4aec730d2b191dd2be73e66c3a2035fcbfe54f5295dbfde3611c0` |
 | `/data/adb/modules/tbox_carlife/post-fs-data.sh` | `3b4bcd4be939ff6a1d1e32d13df1cf86841e1188d1d5b8c685be45a39a277ab6` |
-| `/data/adb/modules/tbox_carlife/system/bin/sdsdk816` | `b3f60737cacf421218098acd16788cdea6385407c9cf6276633e0ca93da9e0c1` |
+| `/data/adb/modules/tbox_carlife/system.prop` | `ee8b11f6f921ac94498e29471ca8adcfc22f9a8731d3868a4677101a49dd4d62` |
+| `/data/adb/modules/tbox_carlife/system/bin/sdsdk816` | `2017248d04afb7c00fffdacaa4822f074dde48736740600aedc6f98462cacbff` |
 | `/data/adb/service.d/tbox_vd_input.sh` | `58dc4f23e0c737e09d1488bd213bab4951b823f5a644bb76361961ea3ede90e3` |
 | `…/priv-app/TboxCarLauncher/TboxCarLauncher.apk` | `e6322f3ec24c54a305595263852ce28326d5940569058d1a7bc564d08cc74b81` |
 
