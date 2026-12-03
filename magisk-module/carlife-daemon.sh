@@ -475,6 +475,11 @@ start_bt_profile_watch() {
         /system/bin/log -t carlife-btwatch "$tag"
         armed=0 hfst=1 av=0 addr="" mode="" checked=-10 tries=0 tries_since=0 unmute_at=-10 unmute_log=-100 hf_pub=""
         mu=1 mu_prev=1 mu_pub="" mu_starts=0
+        # avrcp_media: 1 only when AVRCP confirms real media playback (pure AVRCP send_ind::MB
+        # without av status:5, advancing Song Total | Pos, or the 1 s AVRCP playback timer);
+        # stays 0 on raw AVDTP-only audio like phone notification chimes.
+        avrcp_media=0 avrcp_pub="" media_starts=0 avrcp_pos=-1 mb_pending=0 mb_at=-100
+        _cr=$(printf '\r')
         # rep: the phone's reported state; stream: it is sending A2DP audio (rx_n seconds in a row
         # at stream rate, the last at uptime rx_at); out_at: last time sdsdk816 played it
         rep=1 stream=0 stream_was=0 rx_n=0 rx_at=-100 rx_last=0 out_at=0 stall_at=0 arming=0
@@ -483,10 +488,26 @@ start_bt_profile_watch() {
             want_unmute=0
             read _bu _bi < /proc/uptime
             now=${_bu%%.*}
+            # Resolve deferred send_ind::MB: AVDTP START immediately logs "av status:5" on the
+            # same thread; pure AVRCP PLAYING logs no "av status:5".
+            if [ "$mb_pending" = 1 ]; then
+                case "$line" in
+                    *"av status:5"*) mb_pending=0 ;;
+                    *"uart recv: "*|*"uart send: "*|*"[command:]"*|*"ON_MUSIC_UNMUTE"*|*"send_ind::OK"*)
+                        [ $((now - mb_at)) -ge 1 ] && { mb_pending=0; [ "$rep" = 4 ] && avrcp_media=1; } ;;
+                    *)
+                        _msg=${line#*: }
+                        _msg=${_msg%"$_cr"}
+                        if [ -n "$_msg" ]; then
+                            mb_pending=0
+                            [ "$rep" = 4 ] && avrcp_media=1
+                        fi ;;
+                esac
+            fi
             case "$line" in
                 # replayed history ends here: its last music state is not a fresh change
                 # (and may lack it altogether): ask for the A2DP state, answered with send_ind::MU
-                *"$tag"*) armed=1; arming=1; rx_n=0; pause_cmd_at=-100; goc_cmd MV ;;
+                *"$tag"*) armed=1; arming=1; rx_n=0; pause_cmd_at=-100; mb_pending=0; goc_cmd MV ;;
                 *"send_ind::MX0"*) a=${line#*send_ind::MX0}; addr=$(echo "$a" | cut -c1-12) ;;
                 *"hf connectted addr:["*) a=${line#*addr:[}; addr=$(echo "${a%%]*}" | tr -d ':') ;;
                 *"send_ind::MG"*) a=${line#*send_ind::MG}; hfst=${a%%[!0-9]*} ;;
@@ -496,18 +517,41 @@ start_bt_profile_watch() {
                     a=${line#*send_ind::MU}; a=${a%%[!0-9]*}
                     if [ -n "$a" ]; then
                         rep=$a
-                        [ "$rep" = 4 ] && pause_cmd_at=-100
+                        if [ "$rep" = 4 ]; then
+                            pause_cmd_at=-100
+                        else
+                            avrcp_media=0; avrcp_pos=-1; mb_pending=0
+                        fi
                     fi ;;
                 # IND_MUSIC_PLAYING / IND_MUSIC_STOPPED, sometimes sent without an MU line
                 *"send_ind::MA"*|*"send_ind::MB"*)
                     a=${line#*send_ind::M}; r=${a#?}
                     case "$r" in
                         [A-Za-z0-9]*) ;;
-                        *) rep=3; [ "${a%"$r"}" = B ] && { rep=4; pause_cmd_at=-100; } ;;
+                        *)
+                            if [ "${a%"$r"}" = B ]; then
+                                rep=4; pause_cmd_at=-100; mb_pending=1; mb_at=$now
+                            else
+                                rep=3; avrcp_media=0; avrcp_pos=-1; mb_pending=0
+                            fi ;;
                     esac ;;
-                *"ON_PAUSE_MUSIC"*) pause_cmd_at=$now; rx_n=0 ;;
-                *"audio_pause a2dp"*|*"a2dp_player_stop(): succ"*) rx_n=0 ;;
-                *"gap connect event: 0"*) hfst=1; av=0; rep=1; rx_n=0; pause_cmd_at=-100 ;;
+                # sdsdk816 only arms the 1 s AVRCP time-polling timer on AVRCP play_status == PLAYING (1);
+                # ignore stale ticks/responses during the 2 s round-trip after ON_PAUSE_MUSIC before
+                # the phone replies send_ind::MA (a real resume sends send_ind::MB, resetting pause_cmd_at).
+                *"get avrcp player time pen second"*)
+                    [ $((now - pause_cmd_at)) -gt 2 ] && { avrcp_media=1; mb_pending=0; } ;;
+                *"Song Total | Pos: "*)
+                    a=${line#*Pos: }
+                    _tot=${a%% |*}
+                    _pos=${a#*| }; _pos=${_pos%% *}
+                    case "$_tot$_pos" in ''|*[!0-9]*) _tot=0; _pos=0 ;; esac
+                    if [ "$rep" = 4 ] && [ "$_tot" -gt 0 ] && [ $((now - pause_cmd_at)) -gt 2 ]; then
+                        [ "$avrcp_pos" -ge 0 ] && [ "$_pos" -gt "$avrcp_pos" ] && { avrcp_media=1; mb_pending=0; }
+                        avrcp_pos=$_pos
+                    fi ;;
+                *"ON_PAUSE_MUSIC"*) pause_cmd_at=$now; rx_n=0; avrcp_media=0; avrcp_pos=-1; mb_pending=0 ;;
+                *"audio_pause a2dp"*|*"a2dp_player_stop(): succ"*|*"avrcp disconnect"*) rx_n=0; avrcp_media=0; avrcp_pos=-1; mb_pending=0 ;;
+                *"gap connect event: 0"*) hfst=1; av=0; rep=1; rx_n=0; pause_cmd_at=-100; avrcp_media=0; avrcp_pos=-1; mb_pending=0 ;;
                 *"uart recv: "*)
                     a=${line##*recv: }; a=${a%% *}; a=${a#"${a%%[!0]*}"}
                     case "$a" in ''|*[!0-9]*) a=0 ;; esac
@@ -563,12 +607,14 @@ start_bt_profile_watch() {
                 echo "$hfst" > "$HFP_STATE_FILE.tmp" 2>/dev/null && mv -f "$HFP_STATE_FILE.tmp" "$HFP_STATE_FILE"
                 hf_pub=$hfst
             fi
-            if [ "$mu" != "$mu_pub" ]; then
+            if [ "$mu" != "$mu_pub" ] || [ "$avrcp_media" != "$avrcp_pub" ]; then
                 read _mu _mi < /proc/uptime
-                [ "$mu" = 4 ] && [ -n "$mu_pub" ] && mu_starts=$((mu_starts + 1))
-                echo "$mu $mu_prev $_mu $mu_starts" > "$MUSIC_STATE_FILE.tmp" 2>/dev/null && mv -f "$MUSIC_STATE_FILE.tmp" "$MUSIC_STATE_FILE"
-                [ -n "$mu_pub" ] && log "BT_MUSIC ${mu_pub} -> $mu (reported=$rep streaming=$stream)"
+                [ "$mu" = 4 ] && [ -n "$mu_pub" ] && [ "$mu_pub" != 4 ] && mu_starts=$((mu_starts + 1))
+                [ "$avrcp_media" = 1 ] && [ -n "$avrcp_pub" ] && [ "$avrcp_pub" != 1 ] && media_starts=$((media_starts + 1))
+                echo "$mu $mu_prev $_mu $mu_starts $avrcp_media $media_starts" > "$MUSIC_STATE_FILE.tmp" 2>/dev/null && mv -f "$MUSIC_STATE_FILE.tmp" "$MUSIC_STATE_FILE"
+                [ -n "$mu_pub" ] && log "BT_MUSIC ${mu_pub} -> $mu (reported=$rep streaming=$stream avrcp=$avrcp_media)"
                 mu_pub=$mu
+                avrcp_pub=$avrcp_media
             fi
             prev=$mode
             if [ $((now - checked)) -ge 2 ]; then

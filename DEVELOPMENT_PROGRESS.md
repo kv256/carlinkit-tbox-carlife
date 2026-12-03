@@ -37,7 +37,7 @@
 | --- | --- | --- | --- |
 | 设备未激活 | Round 7 的 `pm disable-user` 拦不住 persistent 应用：MainAiBox 开机仍以 `added application` 启动并弹 Toast | 改用 `pm hide`；`tbox_vd_input.sh` 迁移旧标记，隐藏当次开机用 appops 屏蔽 Toast | ✅ 车上确认不再显示 |
 | 通话后无声 | 车机蓝牙通话挂断后，蓝牙音乐不自动恢复（手动恢复有声） | 车机失去 / 重新获得媒体焦点时发 `MODULE_CONTROL` MUSIC=0 / MUSIC=1。改为在蓝牙音乐在播（或 3 s 内刚停）时用 goc `AT#MB` / `AT#MS`，车机媒体键在蓝牙音乐播放时也走 goc（`hu_bt_music_key`）。12-02 车测发现失去焦点 3–8 s 内快速恢复时偶发 `goc_play_sent=false`：因 `AT#MB` 后手机仍持续发约 5 s 静音 A2DP 尾流且 `audio_pause a2dp` 未清 `rx_n`，`bt.music` 仍滞留为 4。现 `carlife-daemon.sh` 在 `ON_PAUSE_MUSIC` 后 6 s 抑制 `stream=1` 并在 `audio_pause a2dp` / `a2dp_player_stop` / 断链时清 `rx_n`；`MdMain` 记下 `AT#MB` 时刻的 `playStarts`，恢复时未观测到新起播即发 `AT#MS` | 🟡 已部署（12-02），待车测 |
-| 音源仲裁 | 手机蓝牙音乐与盒子 App 同时播放时车机键控制对象不明 | 后开始播放的音源胜出：App 开播时蓝牙在播 → `AT#MB` 暂停手机，车机键发给 App；手机恢复播放时 App 在播 → 注入 `MEDIA_PAUSE` 暂停 App，车机键发给蓝牙。`sdsdk816`（uid 0）自己的 AudioTrack 不算 App。日志 `music_source` | 🟡 已部署（11-27），待车测 |
+| 音源仲裁 | 手机蓝牙音乐与盒子 App 同时播放时车机键控制对象不明；12-03 车测发现手机通知提示音会短开 A2DP（仅发 `AVDTP START`，不发任何 AVRCP 播放事件），原仲裁按 `BT_MUSIC=4` 立刻发 `MEDIA_PAUSE` 导致盒子 YouTube 误暂停 | 协议层区分「真媒体播放」与「通知音」：`carlife-daemon.sh` 监听 `sdsdk816` 的 AVRCP 播放确认信号（不伴随 `av status:5` 的纯 AVRCP `send_ind::MB`、递增的 `Song Total \| Pos`、`get avrcp player time pen second` 定时器），将 `avrcp_media`（0/1）与 `media_starts` 写入 `/cache/carlife/bt.music` 第 5–6 列；`MdMain.arbitrateMusic()` 仅在 `avrcp_media=1` 新起播时接管音源并立即发 `MEDIA_PAUSE`（0 延时），仅开 A2DP 的通知提示音（`avrcp=0`）直接混音播完、永不暂停盒子 App；盒子 App 开播时若蓝牙在播仍发 `AT#MB` 暂停手机。日志 `BT_MUSIC ... avrcp=0/1`、`music_source` | 🟡 已部署（12-03），待车测 |
 | 蓝牙音乐卡顿 | 11-30 车测 YouTube 断声 5–15 s；12-01/12-02 车测短卡顿；12-03 车测 `btsnoop.1.log`（35.5 MB）显示 `09:47–09:59` 出现 145 次 >85 ms 包间隔（140 次在 85–120 ms，其中 `09:47–09:54` 零丢包但有 67 次 85–118 ms 抖动） | 12-02 修复 `/data/goc/btsnoop.1..3.log` 同目录轮转并加 `BT_A2DP_DIP`。12-03 反汇编 `sdsdk816` `a2dp_player_start` 发现原厂 Bug：算了 `frame_count*6` 却未写回栈变量，实际传给 `AudioTrack` 仍只有 1×（3536 帧 ≈ 80 ms），扛不住 85–120 ms 正常空口抖动。扩展 `scripts/patch_sdsdk816.py`（`--buf-mult 4`）将 `AudioTrack` 缓冲扩大为 **4×（14,144 帧 ≈ 320 ms）**，保持 Bitpool 53（328 kbps）不降音质 | 🟡 已部署（12-03），待车测 |
 | 蓝牙音质（SBC Bitpool） | `btsnoop.log` 发现原厂 `sdsdk816` 没开 AAC（无 AAC 解码器）且硬编码把 SBC `Max Bitpool` 压到 32（212 kbps），低于 A2DP 中档 | `scripts/patch_sdsdk816.py` 补丁 5 处 `0x20 -> 0x35`（Bitpool 53 / 328 kbps）+ `0xead96..0xead9b` 将 `AudioTrack` 缓冲扩至 4×（320 ms），经 Magisk 模块挂载 `/system/bin/sdsdk816`（原厂二进制不入库、不动 `/system` 分区）。12-03 实车 `btsnoop.1.log` 已确认全程协商 `bitpool=53`（328 kbps），本次叠加 4× 缓冲待复测 | 🟡 已部署（12-03），待车测 |
 | YouTube 播放卡死 | 12-03 车测 ReVanced YouTube 播约 1 分钟偶发 `HTTP 403`（默认伪装客户端 `ANDROID_REEL_NO_AUTH` 报 45 次 400），回退 `NuPlayer` 后高通私有 `MM_OSAL`（`Mpeg4File`）在读失败时陷入无限死循环，每秒狂刷 3,500 行日志（每 3 分钟 52 MB）长达 15 分钟 | 1）将 ReVanced YouTube / YouTube Music 的 `Spoof video streams` 切换为 `ANDROID_VR_1_43_32`；2）在 `magisk-module/system.prop` 设 `vendor.mm.enable.qcom_parser=1047807`（关闭 bit 8/9 `3GP/MP4/3G2`），改走 Android 原生 `MPEG4Extractor`，彻底根除 `MM_OSAL` 死循环 | 🟡 已部署（12-03），待车测 |
@@ -82,12 +82,12 @@ Codex 复审（`codex review --uncommitted`）：无问题。
 
 ## 3. 盒子部署状态
 
-**2026-12-03 16:59 部署（当前）**，备份于 `/data/adb/carlife/pre-atbuf.bak/`（先前备份在 `pre-btfix.bak/`、`pre-pipfix.bak/`）。新版 `sdsdk816`（Bitpool 53 + AudioTrack 4× 缓冲 320 ms）、`vendor.mm.enable.qcom_parser=1047807`、ReVanced `ANDROID_VR_1_43_32` 均已热生效。当前模式 CarLife，`persist.suding.bt.snoop.enable=1`，`fps=30`。
+**2026-12-03 22:58 部署（当前）**，备份于 `/data/adb/carlife/pre-avrcpfix.bak/`（先前备份在 `pre-chimefix.bak/`、`pre-atbuf.bak/`、`pre-btfix.bak/`、`pre-pipfix.bak/`）。新版 `carlife-daemon.sh` + `carlife-md-api28.jar`（AVRCP 协议层区分真媒体播放与通知音，并屏蔽 `ON_PAUSE_MUSIC` 后 2 s 往返窗口内的残留 AVRCP 定时器回弹；家中已实测通知音 `avrcp=0` 不误暂停、手机真媒体 `avrcp=1` 即时接管）、`sdsdk816`（Bitpool 53 + AudioTrack 4× 缓冲 320 ms，家中已实测 `FrmCnt=14144 / FrmRdy=10560 / Underruns=0`）、`vendor.mm.enable.qcom_parser=1047807`、ReVanced `ANDROID_VR_1_43_32` 均已生效。当前模式 CarLife，`persist.suding.bt.snoop.enable=1`，`fps=30`。
 
 | 文件 | SHA-256 |
 | --- | --- |
-| `/data/adb/carlife/carlife-md-api28.jar` | `aadae23fc2d87ce16ddf83cb69ac925b9c4b1da80402fb9f1389a74268597993` |
-| `/data/adb/carlife/carlife-daemon.sh` | `0e9b774e7ef4aec730d2b191dd2be73e66c3a2035fcbfe54f5295dbfde3611c0` |
+| `/data/adb/carlife/carlife-md-api28.jar` | `d4292b54189d7237fbc1ae05b4fe873bfd9ac90bcaa084c34cd6f39a8bb8e1df` |
+| `/data/adb/carlife/carlife-daemon.sh` | `645e18f2b035150ce9386a4d405b9bc815f66faa321e00a207440dd92d31197b` |
 | `/data/adb/modules/tbox_carlife/post-fs-data.sh` | `3b4bcd4be939ff6a1d1e32d13df1cf86841e1188d1d5b8c685be45a39a277ab6` |
 | `/data/adb/modules/tbox_carlife/system.prop` | `ee8b11f6f921ac94498e29471ca8adcfc22f9a8731d3868a4677101a49dd4d62` |
 | `/data/adb/modules/tbox_carlife/system/bin/sdsdk816` | `2017248d04afb7c00fffdacaa4822f074dde48736740600aedc6f98462cacbff` |

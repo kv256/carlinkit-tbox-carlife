@@ -308,7 +308,7 @@ public final class MdMain {
         // A box app starting while phone Bluetooth music plays pauses the phone (MB); the phone's
         // music starting again (e.g. resumed on the phone) pauses the app (MEDIA_PAUSE).
         static final int SOURCE_NONE=0,SOURCE_BT=1,SOURCE_APP=2;
-        int musicOwner=SOURCE_NONE;boolean appMusicWas,btMusicWas;long lastMusicCheck,btStartsSeen=-1;
+        int musicOwner=SOURCE_NONE;boolean appMusicWas,btMediaWas;long lastMusicCheck,btMediaStartsSeen=-1;
         // When the user last paused Bluetooth music with the HU's Pause key (elapsedRealtime, 0 none):
         // a stop of the phone's music around that time is that pause, not one to undo after a call.
         long btUserPausedAt,btUserPauseStarts=-1;
@@ -735,7 +735,7 @@ public final class MdMain {
         synchronized void resetAudio(){
             playback.close();audio.stop();if(speech!=null){speech.stop();speech.queue.clear();}if(assistant!=null){assistant.stop();assistant.queue.clear();}
             synchronized(audio.queue){audio.queue.clear();audioWireActive=false;pendingMusicStatus=null;pendingNaviStatus=null;pendingVrStatus=null;assistantWireActive=false;assistantAnnounced=false;}
-            audioNegotiated=false;audioAttempted=false;speechAttempted=false;assistantAttempted=false;assistantHuStopped=false;assistantStopSequence=0;nextAudioLane=0;audioHuMuted=false;audioHuFocusPaused=false;audioHuPauseInjected=false;audioHuBtPaused=false;audioHuBtPauseSent=false;audioHuBtPauseStarts=-1;musicOwner=SOURCE_NONE;appMusicWas=false;btMusicWas=false;btStartsSeen=-1;btUserPausedAt=0;audioBluetooth=false;speechWireActive=false;naviWireActive=false;routeNavigationActive=false;
+            audioNegotiated=false;audioAttempted=false;speechAttempted=false;assistantAttempted=false;assistantHuStopped=false;assistantStopSequence=0;nextAudioLane=0;audioHuMuted=false;audioHuFocusPaused=false;audioHuPauseInjected=false;audioHuBtPaused=false;audioHuBtPauseSent=false;audioHuBtPauseStarts=-1;musicOwner=SOURCE_NONE;appMusicWas=false;btMediaWas=false;btMediaStartsSeen=-1;btUserPausedAt=0;audioBluetooth=false;speechWireActive=false;naviWireActive=false;routeNavigationActive=false;
         }
         void musicStatusReply(){synchronized(audio.queue){pendingMusicStatus=new MusicStatus(audio.queue.epoch(),audioWireActive&&!audioHuMuted&&!audioBluetooth&&mediaPlaybackActive());}wake();}
         void naviStatusReply(){synchronized(audio.queue){pendingNaviStatus=new MusicStatus(audio.queue.epoch(),speechWireActive||routeNavigationActive);}wake();}
@@ -1060,27 +1060,31 @@ public final class MdMain {
             long now=SystemClock.uptimeMillis();if(now-lastMusicCheck<300)return;lastMusicCheck=now;
             arbitrateMusic();
         }
-        /** Only one music source plays: the one that started last wins (see musicOwner). */
+        /** Only one music source plays: the one that started last wins (see musicOwner).
+         *  Phone Bluetooth takes over only on AVRCP media playback (m.mediaPlaying), ignoring
+         *  AVDTP-only audio such as phone notification chimes that never report AVRCP PLAYING. */
         synchronized void arbitrateMusic(){
             if(!open)return;
             boolean app=PlaybackActivity.musicPlayerActive();
             GocMusic m=GocMusic.read();
             boolean bt=m!=null&&m.state==GocMusic.PLAYING,connected=m!=null&&m.state>=GocMusic.CONNECTED;
-            // playStarts also catches a stop and restart of the phone's music between two checks.
-            boolean appStarted=app&&!appMusicWas,btStarted=bt&&(!btMusicWas||(btStartsSeen>=0&&m.playStarts>btStartsSeen));
-            appMusicWas=app;btMusicWas=bt;if(m!=null)btStartsSeen=m.playStarts;
-            if(appStarted&&btStarted){
+            boolean btMedia=m!=null&&m.mediaPlaying;
+            long nowEr=SystemClock.elapsedRealtime();
+            // mediaStarts also catches a stop and restart of phone media between two checks.
+            boolean appStarted=app&&!appMusicWas;
+            boolean btMediaStarted=btMedia&&(!btMediaWas||(btMediaStartsSeen>=0&&m.mediaStarts>btMediaStartsSeen));
+            appMusicWas=app;btMediaWas=btMedia;if(m!=null)btMediaStartsSeen=m.mediaStarts;
+            if(appStarted&&btMediaStarted){
                 // Both seen starting at once (e.g. at session start): Bluetooth is the newer one
                 // if its state changed just now, else the app is.
-                if(SystemClock.elapsedRealtime()-m.changedElapsedMs<=1000)appStarted=false;else btStarted=false;
+                if(nowEr-m.changedElapsedMs<=1000)appStarted=false;else btMediaStarted=false;
             }
-            // The newly started source replaces any pending HU resume of the other one.
-            if(appStarted)audioHuBtPaused=false;
-            if(btStarted)audioHuPauseInjected=false;
             if(appStarted){
+                audioHuBtPaused=false;
                 musicOwner=SOURCE_APP;
-                if(bt){boolean sent=GocPhone.send("MB");logFields("music_source","session_id",sessionId,"source","app","paused","bluetooth","goc_pause_sent",sent);}
-            }else if(btStarted){
+                if(bt||btMedia){boolean sent=GocPhone.send("MB");logFields("music_source","session_id",sessionId,"source","app","paused","bluetooth","goc_pause_sent",sent);}
+            }else if(btMediaStarted){
+                audioHuPauseInjected=false;
                 musicOwner=SOURCE_BT;
                 if(app){sink.mediaPause();logFields("music_source","session_id",sessionId,"source","bluetooth","paused","app");}
             }
