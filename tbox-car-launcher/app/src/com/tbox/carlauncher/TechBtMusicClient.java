@@ -194,6 +194,7 @@ public final class TechBtMusicClient {
         started = false;
         handler.removeCallbacks(reconnectRunnable);
         handler.removeCallbacks(btStatePoller);
+        handler.removeCallbacks(quickPollRunnable);
         if (btController != null) {
             try { btController.unregisterCallback(controllerCallback); } catch (Throwable ignored) {}
             btController = null;
@@ -483,12 +484,28 @@ public final class TechBtMusicClient {
         notifyListener();
     }
 
+    private final Runnable quickPollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!started) return;
+            pollBridgeBtState();
+        }
+    };
+
+    private void scheduleQuickPolls() {
+        handler.removeCallbacks(quickPollRunnable);
+        handler.postDelayed(quickPollRunnable, 200L);
+        handler.postDelayed(quickPollRunnable, 600L);
+    }
+
     public boolean play() {
         pollBridgeBtState();
         if (!snap.a2dpConnected || bridgeBtState == VdInputBridge.BT_STATE_DISCONNECTED) {
             return false;
         }
-        return sendBridgeBtCmd(VdInputBridge.BT_CMD_PLAY);
+        boolean ok = sendBridgeBtCmd(VdInputBridge.BT_CMD_PLAY);
+        if (ok) scheduleQuickPolls();
+        return ok;
     }
 
     public boolean pause() {
@@ -496,7 +513,9 @@ public final class TechBtMusicClient {
         if (!snap.a2dpConnected || bridgeBtState == VdInputBridge.BT_STATE_DISCONNECTED) {
             return false;
         }
-        return sendBridgeBtCmd(VdInputBridge.BT_CMD_PAUSE);
+        boolean ok = sendBridgeBtCmd(VdInputBridge.BT_CMD_PAUSE);
+        if (ok) scheduleQuickPolls();
+        return ok;
     }
 
     public boolean next() {

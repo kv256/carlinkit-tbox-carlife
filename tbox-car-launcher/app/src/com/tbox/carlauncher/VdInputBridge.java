@@ -152,14 +152,18 @@ public final class VdInputBridge {
     // while playing (0 = unknown). Lets the launcher extrapolate without re-anchoring stale values.
     private static volatile long btPosAtMs = 0L;
     private static volatile long btDurMs = 0L;
-    // A phone that streams A2DP is playing whatever it reports: YouTube on an iPhone reports
-    // "paused" ([MA]) while it keeps playing. sdsdk816 logs its H5 UART receive rate every second
-    // ("uart recv: N byte/s"); an SBC stream is ~28 KB/s, and a phone suspends it ~3 s after a real
-    // pause. Same rule as carlife-daemon.sh: 3 s in a row at stream rate, the last within 3 s.
-    private static final int BT_RX_STREAM = 15000;
-    private static volatile int btRxRun = 0;
-    private static volatile long btRxAtMs = 0L;
-    private static volatile long btStreamPosAtMs = 0L;
+    // Idle UART receive guard + actual A2DP streaming gate:
+    // Real A2DP SBC streaming is ~28-50 KB/s every second and opens av status:5 / a2dp_player_start.
+    // While the phone plays over AirPlay or AirPods, Bluetooth AVRCP still echoes send_ind::MB
+    // while av status stays 4 and uart recv stays ~70 B/s; gate PLAYING on real A2DP activity.
+    private static final int BT_RX_IDLE_THRESHOLD = 5000;
+    private static final int BT_RX_STREAM_THRESHOLD = 15000;
+    private static final int BT_RX_IDLE_SECONDS = 5;
+    private static volatile boolean btA2dpLinkStreaming = false;
+    private static volatile int btLowRxRun = 0;
+    private static volatile long btPlayStartAtMs = 0L;
+    private static volatile long btPauseCmdAtMs = 0L;
+    private static volatile long btPendingPlayAtMs = 0L;
 
     public static void main(String[] args) {
         Looper.prepareMainLooper();
@@ -283,6 +287,44 @@ public final class VdInputBridge {
         t.start();
     }
 
+    private static boolean matchesToken(String line, String token) {
+        int idx = line.indexOf(token);
+        if (idx < 0) return false;
+        int end = idx + token.length();
+        return end >= line.length() || !Character.isLetterOrDigit(line.charAt(end));
+    }
+
+    private static void applyBtState(int newState, String reason) {
+        int prev = btA2dpState;
+        long nowEr = SystemClock.elapsedRealtime();
+        if (prev == BT_STATE_PLAYING && newState != BT_STATE_PLAYING && btPosAtMs > 0L) {
+            // freeze the position where playback stopped
+            long pos = btPosMs + Math.max(0L, nowEr - btPosAtMs);
+            btPosMs = btDurMs > 0L ? Math.min(pos, btDurMs) : pos;
+            btPosAtMs = nowEr;
+        } else if (newState == BT_STATE_PLAYING && prev != BT_STATE_PLAYING) {
+            btPosAtMs = nowEr; // the position did not advance while paused
+            btPlayStartAtMs = nowEr;
+            btLowRxRun = 0;
+        }
+        if (newState != BT_STATE_PLAYING) {
+            btLowRxRun = 0;
+        }
+        btA2dpState = newState;
+        btLastEventMs = System.currentTimeMillis();
+        if (newState == BT_STATE_DISCONNECTED) {
+            btTitle = "";
+            btArtist = "";
+            btAlbum = "";
+            btPosMs = 0L;
+            btPosAtMs = 0L;
+            btDurMs = 0L;
+        }
+        if (prev != newState) {
+            Log.i(TAG, "BT A2DP state changed: " + prev + " -> " + newState + " (" + reason + ")");
+        }
+    }
+
     private static void parseBtLogLine(String line) {
         if (line == null || line.isEmpty()) return;
         int rx = line.indexOf("uart recv: ");
@@ -291,52 +333,100 @@ public final class VdInputBridge {
             while (i < line.length() && Character.isDigit(line.charAt(i)) && v < 100000000) {
                 v = v * 10 + (line.charAt(i++) - '0');
             }
-            if (v >= BT_RX_STREAM) {
-                btRxRun = btRxRun + 1;
-                btRxAtMs = SystemClock.elapsedRealtime();
+            if (v < BT_RX_IDLE_THRESHOLD) {
+                int run = btLowRxRun + 1;
+                btLowRxRun = run;
+                if (run >= 3) {
+                    btA2dpLinkStreaming = false;
+                }
+                long nowEr = SystemClock.elapsedRealtime();
+                if (btA2dpState == BT_STATE_PLAYING && run >= BT_RX_IDLE_SECONDS
+                    && nowEr - btPlayStartAtMs >= 5000L) {
+                    applyBtState(BT_STATE_PAUSED, "idle uart recv " + v + " byte/s for " + run + "s");
+                }
             } else {
-                btRxRun = 0;
+                btLowRxRun = 0;
+                if (v >= BT_RX_STREAM_THRESHOLD) {
+                    btA2dpLinkStreaming = true;
+                }
             }
             return;
         }
-        if (line.indexOf('[') < 0 && line.indexOf("a2dp") < 0) return; // other sdsdk816 lines
+        if (line.indexOf('[') < 0 && line.indexOf("send_ind::") < 0
+            && line.indexOf("av status:") < 0 && line.indexOf("a2dp") < 0
+            && line.indexOf("ON_PAUSE_MUSIC") < 0 && line.indexOf("ON_PLAY_MUSIC") < 0
+            && line.indexOf("gap connect event: 0") < 0) {
+            return; // skip noisy sdsdk816 lines
+        }
         int newState = -99;
-        if (line.contains("[MU0]") || line.contains("[MU1]") || line.contains("[MU2]")
-            || line.contains("[MY]") || line.contains("a2dp连接状态: 0")) {
+        boolean fromBtReadEcho = false;
+        if (line.contains("ON_PAUSE_MUSIC")) {
+            btPauseCmdAtMs = SystemClock.elapsedRealtime();
+            btPendingPlayAtMs = 0L;
+            if (btA2dpState > BT_STATE_DISCONNECTED) {
+                newState = BT_STATE_PAUSED;
+            }
+        } else if (line.contains("ON_PLAY_MUSIC")) {
+            btPauseCmdAtMs = 0L;
+        } else if (matchesToken(line, "av status:5") || line.contains("a2dp_player_start(int, int, int): start succ")) {
+            btA2dpLinkStreaming = true;
+            long pendingAt = btPendingPlayAtMs;
+            if (pendingAt > 0L && SystemClock.elapsedRealtime() - pendingAt <= 3000L) {
+                btPendingPlayAtMs = 0L;
+                newState = BT_STATE_PLAYING;
+            } else {
+                return;
+            }
+        } else if (line.contains("[MU0]") || line.contains("[MU1]") || line.contains("[MU2]")
+            || line.contains("[MY]") || line.contains("a2dp连接状态: 0")
+            || matchesToken(line, "send_ind::MU0") || matchesToken(line, "send_ind::MU1")
+            || matchesToken(line, "send_ind::MU2") || matchesToken(line, "av status:2")
+            || matchesToken(line, "av status:3") || line.contains("gap connect event: 0")) {
+            btA2dpLinkStreaming = false;
+            btPauseCmdAtMs = 0L;
+            btPendingPlayAtMs = 0L;
             newState = BT_STATE_DISCONNECTED;
+        } else if (matchesToken(line, "send_ind::MU4") || matchesToken(line, "send_ind::MB")) {
+            btPauseCmdAtMs = 0L;
+            if (btA2dpLinkStreaming) {
+                btPendingPlayAtMs = 0L;
+                newState = BT_STATE_PLAYING;
+            } else {
+                btPendingPlayAtMs = SystemClock.elapsedRealtime();
+            }
         } else if (line.contains("[MU4]") || line.contains("[MB]")) {
-            newState = BT_STATE_PLAYING;
-        } else if (line.contains("[MU3]") || line.contains("[MA]")) {
+            fromBtReadEcho = true;
+            if (btA2dpLinkStreaming) {
+                btPendingPlayAtMs = 0L;
+                newState = BT_STATE_PLAYING;
+            }
+        } else if (line.contains("[MU3]") || line.contains("[MA]")
+            || matchesToken(line, "send_ind::MU3") || matchesToken(line, "send_ind::MA")
+            || matchesToken(line, "av status:4")) {
+            btPendingPlayAtMs = 0L;
+            if (matchesToken(line, "av status:4")) {
+                btA2dpLinkStreaming = false;
+            }
             newState = BT_STATE_PAUSED;
+        } else if (line.contains("audio_pause a2dp") || line.contains("a2dp_player_stop(): succ")) {
+            btA2dpLinkStreaming = false;
+            btPendingPlayAtMs = 0L;
+            if (btA2dpState == BT_STATE_PLAYING) {
+                newState = BT_STATE_PAUSED;
+            }
         } else if (line.contains("a2dp连接状态: 1")) {
             if (btA2dpState <= BT_STATE_DISCONNECTED) {
                 newState = BT_STATE_PAUSED;
             }
         }
         if (newState != -99) {
-            int prev = btA2dpState;
-            long nowEr = SystemClock.elapsedRealtime();
-            if (prev == BT_STATE_PLAYING && newState != BT_STATE_PLAYING && btPosAtMs > 0L) {
-                // freeze the position where playback stopped
-                long pos = btPosMs + Math.max(0L, nowEr - btPosAtMs);
-                btPosMs = btDurMs > 0L ? Math.min(pos, btDurMs) : pos;
-                btPosAtMs = nowEr;
-            } else if (newState == BT_STATE_PLAYING && prev != BT_STATE_PLAYING) {
-                btPosAtMs = nowEr; // the position did not advance while paused
+            if (fromBtReadEcho && newState == BT_STATE_PLAYING
+                && btPauseCmdAtMs > 0L
+                && SystemClock.elapsedRealtime() - btPauseCmdAtMs < 300L) {
+                // Ignore a lagged BTRead [MB]/[MU4] echo right after ON_PAUSE_MUSIC.
+                return;
             }
-            btA2dpState = newState;
-            btLastEventMs = System.currentTimeMillis();
-            if (newState == BT_STATE_DISCONNECTED) {
-                btTitle = "";
-                btArtist = "";
-                btAlbum = "";
-                btPosMs = 0L;
-                btPosAtMs = 0L;
-                btDurMs = 0L;
-            }
-            if (prev != newState) {
-                Log.i(TAG, "BT A2DP state changed: " + prev + " -> " + newState + " (" + line.trim() + ")");
-            }
+            applyBtState(newState, line.trim());
             return;
         }
 
@@ -1198,30 +1288,15 @@ public final class VdInputBridge {
                         }
                     }
                     if (reply != null) {
-                        int st = btA2dpState;
-                        long posAt = btPosAtMs;
-                        long nowEr = SystemClock.elapsedRealtime();
-                        if (st == BT_STATE_PAUSED && btRxRun >= 3 && nowEr - btRxAtMs <= 3000L) {
-                            st = BT_STATE_PLAYING;
-                            // the reported pause froze the position: without fresh [MT] updates
-                            // (none while YouTube shows an ad) let it advance from the moment the
-                            // stream was seen, not from when it froze (a jump)
-                            if (posAt > 0L && nowEr - posAt > 2500L) {
-                                if (btStreamPosAtMs < posAt) btStreamPosAtMs = nowEr;
-                                posAt = btStreamPosAtMs;
-                            }
-                        } else {
-                            btStreamPosAtMs = 0L;
-                        }
                         reply.writeNoException();
-                        reply.writeInt(st);
+                        reply.writeInt(btA2dpState);
                         reply.writeLong(btLastEventMs);
                         reply.writeString(btTitle);
                         reply.writeString(btArtist);
                         reply.writeString(btAlbum);
                         reply.writeLong(btPosMs);
                         reply.writeLong(btDurMs);
-                        reply.writeLong(posAt); // appended: older clients stop reading before it
+                        reply.writeLong(btPosAtMs); // appended: older clients stop reading before it
                     }
                     return true;
                 } else if (code == TX_SWITCH_DPI) {

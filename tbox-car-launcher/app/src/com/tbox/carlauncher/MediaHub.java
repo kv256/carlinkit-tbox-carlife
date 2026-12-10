@@ -209,13 +209,18 @@ public final class MediaHub implements MediaNotificationListener.Callback, TechB
     private void refreshCombinedState() {
         MediaController localPlaying = null;
         MediaController localRecent = null;
+        MediaController airPlayCtrl = null;
 
         for (MediaController mc : tracked) {
             PlaybackState pb = mc.getPlaybackState();
             int st = pb != null ? pb.getState() : PlaybackState.STATE_NONE;
+            boolean isAirPlay = "com.tbox.usbswitch".equals(mc.getPackageName());
+            if (isAirPlay && st != PlaybackState.STATE_ERROR && st != PlaybackState.STATE_NONE) {
+                airPlayCtrl = mc;
+            }
             if (st == PlaybackState.STATE_PLAYING) {
                 localPlaying = mc;
-                break;
+                if (isAirPlay) break;
             }
             if (localRecent == null && st != PlaybackState.STATE_ERROR) {
                 MediaMetadata mm = mc.getMetadata();
@@ -238,16 +243,24 @@ public final class MediaHub implements MediaNotificationListener.Callback, TechB
 
         state.btA2dpConnected = btConnected;
 
+        boolean airPlayPlaying = localPlaying != null && "com.tbox.usbswitch".equals(localPlaying.getPackageName());
+
         // Priority:
+        // 0. AirPlay Wi-Fi speaker actively playing (takes precedence over BT AVRCP echo from the same phone)
         // 1. Phone BT music/video actively playing (unless a local box MediaController is also actively playing more recently)
         // 2. Local box MediaController actively playing
-        // 3. Phone BT music/video with metadata & connected A2DP (when no local app is playing and BT updated >= local)
-        // 4. Local box paused MediaController with metadata
-        // 5. Notification fallback / Idle
-        if (btPlaying && (localPlaying == null || btSnap.lastUpdateMs >= localLastUpdateMs)) {
+        // 3. Paused AirPlay session (keep Wi-Fi speaker card steady on pause instead of flipping to BT AVRCP echo)
+        // 4. Phone BT music/video with metadata & connected A2DP (when no local app is playing and BT updated >= local)
+        // 5. Local box paused MediaController with metadata
+        // 6. Notification fallback / Idle
+        if (airPlayPlaying) {
+            applyLocalController(localPlaying);
+        } else if (btPlaying && (localPlaying == null || btSnap.lastUpdateMs >= localLastUpdateMs)) {
             applyBluetoothState();
         } else if (localPlaying != null) {
             applyLocalController(localPlaying);
+        } else if (airPlayCtrl != null) {
+            applyLocalController(airPlayCtrl);
         } else if (btHasInfo && (localRecent == null || btSnap.lastUpdateMs >= localLastUpdateMs)) {
             applyBluetoothState();
         } else if (localRecent != null) {
@@ -328,7 +341,19 @@ public final class MediaHub implements MediaNotificationListener.Callback, TechB
         state.hasSession = true;
         state.isBluetoothSource = "com.carsyso.bluetooth".equals(pkg) || "com.android.bluetooth".equals(pkg);
         state.packageName = pkg;
-        state.sourceLabel = UiUtil.getAppLabel(ctx, pkg);
+        boolean isAirPlay = "com.tbox.usbswitch".equals(pkg);
+        state.sourceLabel = isAirPlay ? "Wi-Fi 音响" : UiUtil.getAppLabel(ctx, pkg);
+        // If AirPlay has not received DMAP text metadata yet, borrow the phone's live AVRCP title/artist.
+        if (isAirPlay && ("AirPlay 播放中".equals(title) || TextUtils.isEmpty(title))
+                && btSnap != null && !TextUtils.isEmpty(btSnap.title)) {
+            title = btSnap.title;
+            if ("Wi-Fi 音响".equals(artist) || TextUtils.isEmpty(artist)) {
+                artist = !TextUtils.isEmpty(btSnap.artist) ? btSnap.artist : "Wi-Fi 音响";
+            }
+            if (duration <= 0 && btSnap.durationMs > 0) {
+                duration = btSnap.durationMs;
+            }
+        }
         state.title = title;
         state.artist = artist;
         state.albumArt = art;
