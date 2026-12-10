@@ -10,7 +10,7 @@ final class PcmAudioSession {
     interface Events {long now();void state(String state,String detail);void wakeWriter();}
     static final SourceLease LEASE=new SourceLease();
     final CarLifeAudio.Queue queue;final Factory factory;final Events events;final CarLifeAudio.Lane lane;final SourceLease leaseGuard;
-    private volatile Thread worker;private volatile Source activeSource;private volatile boolean stop;private volatile boolean sourceActive;
+    private volatile Thread worker;private volatile Source activeSource;private volatile boolean stop,drainOnStop;private volatile boolean sourceActive;
     private volatile boolean cleanupConfirmed=true;private String error;
     // Native MEDIA may keep its capture ready without claiming the HU audio source.
     // Only a real playback signal opens the wire; PCM amplitude is never a trigger.
@@ -31,7 +31,7 @@ final class PcmAudioSession {
     private boolean start(boolean requestedWarm){
         if(worker!=null&&worker.isAlive())return !stop;
         if(!cleanupConfirmed||leaseGuard.isHeld()){state("blocked","previous audio source has not retired");return false;}
-        stop=false;error=null;warm=requestedWarm;playbackActive=false;wireOpen=false;preroll.clear();gateGeneration++;
+        stop=false;drainOnStop=false;error=null;warm=requestedWarm;playbackActive=false;wireOpen=false;preroll.clear();gateGeneration++;
         final long token=queue.epoch();activeToken=token;worker=new Thread(new Runnable(){public void run(){capture(token);}},"carlife-output-"+lane.name().toLowerCase(java.util.Locale.ROOT));worker.setDaemon(true);worker.start();return true;
     }
     synchronized void setPlaybackActive(boolean active){
@@ -101,13 +101,14 @@ final class PcmAudioSession {
             activeSource=null;
             boolean released=source==null;
             if(source!=null)try{source.close();released=true;}catch(Exception e){failed(e);}catch(LinkageError e){failed(new IOException("audio source cleanup API unavailable",e));}
-            synchronized(this){sourceActive=false;if(started)queue.stop(token,now());wireOpen=false;preroll.clear();gateGeneration++;cleanupConfirmed=released;}
+            synchronized(this){sourceActive=false;if(started){if(drainOnStop)queue.drainStop(token,now());else queue.stop(token,now());}wireOpen=false;preroll.clear();gateGeneration++;cleanupConfirmed=released;}
             if(lease)leaseGuard.release(this,released);
             wakeWriter();state("stopped",cleanupConfirmed?"capture released; partial final chunk discarded":"capture release unconfirmed");
         }
     }
     private void failed(Exception e){synchronized(this){error=e.getClass().getSimpleName()+": "+e.getMessage();}state("failed",error);}
-    synchronized void stop(){stop=true;playbackActive=false;wireOpen=false;preroll.clear();gateGeneration++;queue.stop(queue.epoch(),now());wakeWriter();Source s=activeSource;if(s!=null)try{s.abort();}catch(RuntimeException ignored){}Thread t=worker;if(t!=null)t.interrupt();}
+    synchronized void stop(){drainOnStop=false;stop=true;playbackActive=false;wireOpen=false;preroll.clear();gateGeneration++;queue.stop(queue.epoch(),now());wakeWriter();Source s=activeSource;if(s!=null)try{s.abort();}catch(RuntimeException ignored){}Thread t=worker;if(t!=null)t.interrupt();}
+    synchronized void drainStop(){drainOnStop=true;stop=true;playbackActive=false;wireOpen=false;preroll.clear();gateGeneration++;queue.drainStop(queue.epoch(),now());wakeWriter();Source s=activeSource;if(s!=null)try{s.abort();}catch(RuntimeException ignored){}Thread t=worker;if(t!=null)t.interrupt();}
     boolean active(){return sourceActive;}
     boolean retired(){Thread t=worker;return (t==null||!t.isAlive())&&cleanupConfirmed;}
     synchronized String error(){return error;}

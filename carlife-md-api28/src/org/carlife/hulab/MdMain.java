@@ -129,7 +129,7 @@ public final class MdMain {
                     BtAudioPolicy.poll(AudioUsage.current());
                 }
                 if(s!=null)s.checkInputTimeout();
-                if(s!=null){s.checkAudioRoutingChange();s.checkNativeCallAudio();s.checkMusicSource();s.maybeReportProgress();s.closeIfWriteStalled();}
+                if(s!=null){s.checkAudioRoutingChange();s.checkNativeCallAudio();s.checkSpeechStopTail();s.checkMusicSource();s.maybeReportProgress();s.closeIfWriteStalled();}
                 try{Thread.sleep(100);}catch(InterruptedException e){break;}
             }
         }},"md-watchdog"); watchdog.setDaemon(true);watchdog.start();
@@ -298,6 +298,8 @@ public final class MdMain {
         final PlaybackActivity playback;
         final boolean audioRequested=!audioSource.equals("off");
         boolean audioNegotiated,audioAttempted,speechAttempted,assistantAttempted;int nextAudioLane;
+        static final long SPEECH_STOP_TAIL_MS=900L;
+        volatile long speechStopDueMs;
         volatile boolean audioHuMuted,audioBluetooth,assistantHuStopped;long assistantStopSequence;
         // audioHuMuted came from the HU taking music focus (MODULE_CONTROL MUSIC=0 / MEDIA_PAUSE, e.g. a
         // head-unit phone call), and how that pause reached the player: an Android MEDIA_PAUSE, or
@@ -516,6 +518,7 @@ public final class MdMain {
                 audioRoutingReloading=true;
                 playback.close();
                 audio.stop();audioAttempted=false;
+                speechStopDueMs=0;
                 if(speech!=null){speech.stop();speechAttempted=false;}
                 if(assistant!=null){assistant.stop();assistantAttempted=false;}
             }
@@ -616,6 +619,7 @@ public final class MdMain {
             boolean hasMedia=!splitAudio||AudioUsage.hasMediaLane();
             boolean hasSpeech=speech!=null&&AudioUsage.hasSpeechLane();
             if(!hasMedia&&!hasSpeech){
+                speechStopDueMs=0;
                 if(audioAttempted||audio.active()){audio.stop();audioAttempted=false;}
                 if(speech!=null&&(speechAttempted||speech.active())){speech.stop();speechAttempted=false;}
                 playback.close();
@@ -623,8 +627,29 @@ public final class MdMain {
             }
             playback.start();
             if(speech!=null){
-                if(!hasSpeech||!playback.speechActive()){if(speechAttempted||speech.active()){speech.stop();speechAttempted=false;}}
-                else if(!speechAttempted&&speech.retired())speechAttempted=speech.start();
+                if(!hasSpeech){
+                    speechStopDueMs=0;
+                    if(speechAttempted||speech.active()){speech.stop();speechAttempted=false;}
+                }else if(!playback.speechActive()){
+                    if(speechAttempted||speech.active()){
+                        long now=SystemClock.uptimeMillis();
+                        if(speechStopDueMs==0){
+                            // Keep TTS open briefly after Android reports player inactive so
+                            // AudioFlinger/r_submix drains and trailing silence flushes the HU's
+                            // internal TTS AudioTrack buffer before TTS_STOP arrives.
+                            speechStopDueMs=now+SPEECH_STOP_TAIL_MS;
+                        }else if(now>=speechStopDueMs){
+                            speechStopDueMs=0;
+                            speech.drainStop();
+                            speechAttempted=false;
+                        }
+                    }else{
+                        speechStopDueMs=0;
+                    }
+                }else{
+                    speechStopDueMs=0;
+                    if(!speechAttempted&&speech.retired())speechAttempted=speech.start();
+                }
             }
             if(assistant!=null){
                 if(assistantHuStopped||!playback.assistantActive()){if(assistantAttempted||assistant.active()){assistant.stop();assistantAttempted=false;}}
@@ -735,7 +760,7 @@ public final class MdMain {
         synchronized void resetAudio(){
             playback.close();audio.stop();if(speech!=null){speech.stop();speech.queue.clear();}if(assistant!=null){assistant.stop();assistant.queue.clear();}
             synchronized(audio.queue){audio.queue.clear();audioWireActive=false;pendingMusicStatus=null;pendingNaviStatus=null;pendingVrStatus=null;assistantWireActive=false;assistantAnnounced=false;}
-            audioNegotiated=false;audioAttempted=false;speechAttempted=false;assistantAttempted=false;assistantHuStopped=false;assistantStopSequence=0;nextAudioLane=0;audioHuMuted=false;audioHuFocusPaused=false;audioHuPauseInjected=false;audioHuBtPaused=false;audioHuBtPauseSent=false;audioHuBtPauseStarts=-1;musicOwner=SOURCE_NONE;appMusicWas=false;btMediaWas=false;btMediaStartsSeen=-1;btUserPausedAt=0;audioBluetooth=false;speechWireActive=false;naviWireActive=false;routeNavigationActive=false;
+            audioNegotiated=false;audioAttempted=false;speechAttempted=false;speechStopDueMs=0;assistantAttempted=false;assistantHuStopped=false;assistantStopSequence=0;nextAudioLane=0;audioHuMuted=false;audioHuFocusPaused=false;audioHuPauseInjected=false;audioHuBtPaused=false;audioHuBtPauseSent=false;audioHuBtPauseStarts=-1;musicOwner=SOURCE_NONE;appMusicWas=false;btMediaWas=false;btMediaStartsSeen=-1;btUserPausedAt=0;audioBluetooth=false;speechWireActive=false;naviWireActive=false;routeNavigationActive=false;
         }
         void musicStatusReply(){synchronized(audio.queue){pendingMusicStatus=new MusicStatus(audio.queue.epoch(),audioWireActive&&!audioHuMuted&&!audioBluetooth&&mediaPlaybackActive());}wake();}
         void naviStatusReply(){synchronized(audio.queue){pendingNaviStatus=new MusicStatus(audio.queue.epoch(),speechWireActive||routeNavigationActive);}wake();}
@@ -1056,6 +1081,10 @@ public final class MdMain {
             }});
         }
         void checkInputTimeout(){if(!transport.isNativeUsb())sink.cancelIfIdle();}
+        void checkSpeechStopTail(){
+            long due=speechStopDueMs;
+            if(due>0&&SystemClock.uptimeMillis()>=due)maybeStartAudio();
+        }
         void checkMusicSource(){
             long now=SystemClock.uptimeMillis();if(now-lastMusicCheck<300)return;lastMusicCheck=now;
             arbitrateMusic();
@@ -1244,7 +1273,7 @@ public final class MdMain {
             }
         }
         void close(){close("session_close");}
-        void close(String reason){synchronized(this){if(!open)return;noteTerminal(reason);open=false;}closeServices();playback.close();audio.stop();audio.queue.clear();if(speech!=null){speech.stop();speech.queue.clear();}if(assistant!=null){assistant.stop();assistant.queue.clear();}wake();try{try{transport.close();}catch(IOException e){log("transport_close_error",e.toString());}stopCapture();sink.cancel();controls.clear();clearVideoQueues();if(writer!=null&&writer!=Thread.currentThread())writer.interrupt();reportProgress("session_closed",mediaSource);logFields("session_closed","session_id",sessionId,"logical_session",nativeLogicalSession,"ever_negotiated",everNegotiated,"terminal_reason",terminalReason,"bytes",bytes,"chunks",chunks,"touches",touchCount);}finally{closeComplete=true;}}
+        void close(String reason){synchronized(this){if(!open)return;noteTerminal(reason);open=false;speechStopDueMs=0;}closeServices();playback.close();audio.stop();audio.queue.clear();if(speech!=null){speech.stop();speech.queue.clear();}if(assistant!=null){assistant.stop();assistant.queue.clear();}wake();try{try{transport.close();}catch(IOException e){log("transport_close_error",e.toString());}stopCapture();sink.cancel();controls.clear();clearVideoQueues();if(writer!=null&&writer!=Thread.currentThread())writer.interrupt();reportProgress("session_closed",mediaSource);logFields("session_closed","session_id",sessionId,"logical_session",nativeLogicalSession,"ever_negotiated",everNegotiated,"terminal_reason",terminalReason,"bytes",bytes,"chunks",chunks,"touches",touchCount);}finally{closeComplete=true;}}
     }
     static boolean terminateChild(Process child){
         child.destroy();try{if(child.waitFor(2000,TimeUnit.MILLISECONDS))return true;child.destroyForcibly();return child.waitFor(2000,TimeUnit.MILLISECONDS);}catch(InterruptedException e){Thread.currentThread().interrupt();return !child.isAlive();}

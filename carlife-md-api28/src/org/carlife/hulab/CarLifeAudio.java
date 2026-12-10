@@ -69,6 +69,11 @@ final class CarLifeAudio {
             // An INIT already in flight remains before STOP in the single transport writer.
             for(Item item:items)if(item.id==lane.dataId)dropped++;items.clear();items.add(new Item(this,lane.channel,lane.stopId,new byte[0],0,now,token));initialized=false;
         }
+        synchronized void drainStop(long token,long now){
+            if(token!=epoch||!initialized)return;
+            // Keep buffered PCM chunks ahead of STOP so the writer flushes the tail before TTS_STOP.
+            items.add(new Item(this,lane.channel,lane.stopId,new byte[0],0,now,token));initialized=false;
+        }
         synchronized Item poll(long now){
             while(!items.isEmpty()){Item i=items.remove();if(i.id==lane.dataId&&now-i.queued>MAX_AGE_MS){dropped++;continue;}return i;}return null;
         }
