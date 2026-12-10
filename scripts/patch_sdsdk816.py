@@ -14,10 +14,18 @@ Stock sdsdk816 has two A2DP issues:
      receives 1x minFrameCount (3536 frames = 80 ms @ 44.1 kHz). Any Bluetooth airlink
      jitter > 80 ms causes an immediate AudioFlinger underrun stutter.
      Patching 0xead96..0xead9b to `lsls r3, r3, #<shift>; str r3, [sp, #0x40]; nop`
-     multiplies the AudioTrack buffer by 2^shift (default 4x = 14144 frames ~= 320 ms).
+     multiplies the AudioTrack buffer by 2^shift (default 2x = 7072 frames ~= 160 ms).
+  3. Passes `notificationFrames = 0` to `new AudioTrack(...)` at 0xeade8. When the
+     buffer is enlarged, AudioFlinger defaults notificationFrames to frameCount/3
+     (e.g. 4714 frames = 107 ms at 4x), which blocks sdsdk816's single-threaded BT
+     stack in AudioTrack::write(blocking=true) long enough to overflow H5/ACL RX
+     buffers and cause severe BT_A2DP_DIP / BT_A2DP_STALL.
+     Patching 0xeaddc..0xeadf3 (same 24 bytes, trading `mov.w r2, #-1` for `mvns r2, r3`)
+     sets explicit `notificationFrames = frameCount >> (shift + 2)` (~884 frames = 20 ms),
+     giving full jitter headroom while keeping BT stack wakeups at ~20 ms.
 
 Usage:
-  python3 scripts/patch_sdsdk816.py <input_sdsdk816> <output_sdsdk816> [--bitpool 53] [--buf-mult 4]
+  python3 scripts/patch_sdsdk816.py <input_sdsdk816> <output_sdsdk816> [--bitpool 53] [--buf-mult 2]
 """
 
 import argparse
@@ -52,6 +60,23 @@ AT_BUF_ORIG = bytes.fromhex(
 )
 BUF_MULT_SHIFTS = {1: 0, 2: 1, 4: 2, 8: 3}
 
+# Expected stock Thumb-2 bytes in a2dp_player_start() at 0xeaddc..0xeadf3 (24 bytes):
+# sets up stack args for `new AudioTrack(...)` with notificationFrames ([sp, #0x14]) = 0.
+AT_NOTIF_OFFSET = 0xEADDC
+AT_NOTIF_ORIG = bytes.fromhex(
+    "109b"      # ldr   r3, [sp, #0x40]  (frameCount)
+    "0193"      # str   r3, [sp, #0x4]
+    "0023"      # movs  r3, #0x0
+    "0293"      # str   r3, [sp, #0x8]   (flags = 0)
+    "0393"      # str   r3, [sp, #0xc]   (cbf = NULL)
+    "0493"      # str   r3, [sp, #0x10]  (user = NULL)
+    "0593"      # str   r3, [sp, #0x14]  (notificationFrames = 0)
+    "0693"      # str   r3, [sp, #0x18]  (sessionId = 0)
+    "0793"      # str   r3, [sp, #0x1c]  (transferType = 0)
+    "0893"      # str   r3, [sp, #0x20]  (offloadInfo = NULL)
+    "4ff0ff32"  # mov.w r2, #0xffffffff  (uid/pid = -1)
+)
+
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -85,6 +110,13 @@ def patch_binary(data: bytearray, bitpool: int, buf_mult: int) -> None:
             f"(expected {AT_BUF_ORIG.hex()})"
         )
 
+    actual_notif = bytes(data[AT_NOTIF_OFFSET : AT_NOTIF_OFFSET + len(AT_NOTIF_ORIG)])
+    if actual_notif != AT_NOTIF_ORIG:
+        raise RuntimeError(
+            f"Unexpected bytes at {hex(AT_NOTIF_OFFSET)}: {actual_notif.hex()} "
+            f"(expected {AT_NOTIF_ORIG.hex()})"
+        )
+
     sep_patched = bytes.fromhex(
         "0481"  # strh r4, [r0, #0x8] (r4 == 0, stores 0x00 to [r0+8] and [r0+9])
         "3f21"  # movs r1, #0x3f
@@ -114,6 +146,32 @@ def patch_binary(data: bytearray, bitpool: int, buf_mult: int) -> None:
         assert len(at_patched) == len(AT_BUF_ORIG)
         data[AT_BUF_OFFSET : AT_BUF_OFFSET + len(AT_BUF_ORIG)] = at_patched
 
+        # Keep AudioTrack notificationFrames at ~minFrameCount/4 (~884 frames = 20 ms @ 44.1 kHz)
+        # regardless of buf_mult so AudioTrack::write(blocking=true) never stalls sdsdk816's BT thread.
+        # Thumb-16: lsrs r2, r3, #(shift + 2) -> 0x081a | ((shift + 2) << 6)
+        notif_shift = shift + 2
+        lsrs_r2 = (0x081A | (notif_shift << 6)).to_bytes(2, "little")
+        notif_patched = (
+            bytes.fromhex(
+                "109b"  # ldr  r3, [sp, #0x40]
+                "0193"  # str  r3, [sp, #0x4]
+            )
+            + lsrs_r2
+            + bytes.fromhex(
+                "0023"  # movs r3, #0x0
+                "0293"  # str  r3, [sp, #0x8]
+                "0393"  # str  r3, [sp, #0xc]
+                "0493"  # str  r3, [sp, #0x10]
+                "0592"  # str  r2, [sp, #0x14]  (notificationFrames = frameCount >> (shift + 2))
+                "0693"  # str  r3, [sp, #0x18]
+                "0793"  # str  r3, [sp, #0x1c]
+                "0893"  # str  r3, [sp, #0x20]
+                "da43"  # mvns r2, r3           (r2 = ~0 = 0xffffffff)
+            )
+        )
+        assert len(notif_patched) == len(AT_NOTIF_ORIG)
+        data[AT_NOTIF_OFFSET : AT_NOTIF_OFFSET + len(AT_NOTIF_ORIG)] = notif_patched
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
@@ -128,9 +186,9 @@ def main() -> int:
     ap.add_argument(
         "--buf-mult",
         type=int,
-        default=4,
+        default=2,
         choices=sorted(BUF_MULT_SHIFTS),
-        help="AudioTrack minFrameCount multiplier (default: 4 -> ~320 ms @ 44.1 kHz)",
+        help="AudioTrack minFrameCount multiplier (default: 2 -> ~160 ms @ 44.1 kHz, 20 ms wakeup)",
     )
     args = ap.parse_args()
 
@@ -142,7 +200,10 @@ def main() -> int:
     args.output.write_bytes(buf)
     args.output.chmod(0o755)
     print(f"Patched SBC Max Bitpool: 32 -> {args.bitpool} (0x{args.bitpool:02x})")
-    print(f"Patched AudioTrack buffer: 1x (80 ms) -> {args.buf_mult}x (~{args.buf_mult * 80} ms)")
+    if args.buf_mult > 1:
+        print(f"Patched AudioTrack buffer: 1x (80 ms) -> {args.buf_mult}x (~{args.buf_mult * 80} ms), notificationFrames=~884 (~20 ms)")
+    else:
+        print("AudioTrack buffer: 1x (stock 80 ms)")
     print(f"  input  sha256: {orig_hash}")
     print(f"  output sha256: {sha256(bytes(buf))}")
     return 0

@@ -482,32 +482,35 @@ start_bt_profile_watch() {
         _cr=$(printf '\r')
         # rep: the phone's reported state; stream: it is sending A2DP audio (rx_n seconds in a row
         # at stream rate, the last at uptime rx_at); out_at: last time sdsdk816 played it
-        rep=1 stream=0 stream_was=0 rx_n=0 rx_at=-100 rx_last=0 out_at=0 stall_at=0 arming=0
+        rep=1 stream=0 stream_was=0 rx_n=0 rx_at=-100 rx_last=0 tx_last=0 out_at=0 stall_at=0 arming=0
         pause_cmd_at=-100 player_start_at=-100
+        dip_hi_tx=0 heal_at=-200 heal_tries=0 bt_reniced_pid=""
         while IFS= read -r line; do
             want_unmute=0
             read _bu _bi < /proc/uptime
             now=${_bu%%.*}
             # Resolve deferred send_ind::MB: AVDTP START immediately logs "av status:5" on the
             # same thread; pure AVRCP PLAYING logs no "av status:5".
+            # Require actual A2DP UART audio (rx_at within 3s) so AVRCP echoes while the phone
+            # streams over AirPlay/AirPods/speaker (uart recv ~70 B/s) never count as BT media.
             if [ "$mb_pending" = 1 ]; then
                 case "$line" in
                     *"av status:5"*) mb_pending=0 ;;
                     *"uart recv: "*|*"uart send: "*|*"[command:]"*|*"ON_MUSIC_UNMUTE"*|*"send_ind::OK"*)
-                        [ $((now - mb_at)) -ge 1 ] && { mb_pending=0; [ "$rep" = 4 ] && avrcp_media=1; } ;;
+                        [ $((now - mb_at)) -ge 1 ] && { mb_pending=0; [ "$rep" = 4 ] && [ $((now - rx_at)) -le 3 ] && avrcp_media=1; } ;;
                     *)
                         _msg=${line#*: }
                         _msg=${_msg%"$_cr"}
                         if [ -n "$_msg" ]; then
                             mb_pending=0
-                            [ "$rep" = 4 ] && avrcp_media=1
+                            [ "$rep" = 4 ] && [ $((now - rx_at)) -le 3 ] && avrcp_media=1
                         fi ;;
                 esac
             fi
             case "$line" in
                 # replayed history ends here: its last music state is not a fresh change
                 # (and may lack it altogether): ask for the A2DP state, answered with send_ind::MU
-                *"$tag"*) armed=1; arming=1; rx_n=0; pause_cmd_at=-100; mb_pending=0; goc_cmd MV ;;
+                *"$tag"*) armed=1; arming=1; rx_n=0; dip_hi_tx=0; pause_cmd_at=-100; mb_pending=0; goc_cmd MV ;;
                 *"send_ind::MX0"*) a=${line#*send_ind::MX0}; addr=$(echo "$a" | cut -c1-12) ;;
                 *"hf connectted addr:["*) a=${line#*addr:[}; addr=$(echo "${a%%]*}" | tr -d ':') ;;
                 *"send_ind::MG"*) a=${line#*send_ind::MG}; hfst=${a%%[!0-9]*} ;;
@@ -536,27 +539,36 @@ start_bt_profile_watch() {
                             fi ;;
                     esac ;;
                 # sdsdk816 only arms the 1 s AVRCP time-polling timer on AVRCP play_status == PLAYING (1);
-                # ignore stale ticks/responses during the 2 s round-trip after ON_PAUSE_MUSIC before
-                # the phone replies send_ind::MA (a real resume sends send_ind::MB, resetting pause_cmd_at).
+                # ignore stale ticks/responses during the 2 s round-trip after ON_PAUSE_MUSIC, and require
+                # actual BT A2DP UART audio (rx_at within 3s) so AirPlay/AirPods AVRCP echoes never trigger.
                 *"get avrcp player time pen second"*)
-                    [ $((now - pause_cmd_at)) -gt 2 ] && { avrcp_media=1; mb_pending=0; } ;;
+                    [ $((now - pause_cmd_at)) -gt 2 ] && [ $((now - rx_at)) -le 3 ] && { avrcp_media=1; mb_pending=0; } ;;
                 *"Song Total | Pos: "*)
                     a=${line#*Pos: }
                     _tot=${a%% |*}
                     _pos=${a#*| }; _pos=${_pos%% *}
                     case "$_tot$_pos" in ''|*[!0-9]*) _tot=0; _pos=0 ;; esac
-                    if [ "$rep" = 4 ] && [ "$_tot" -gt 0 ] && [ $((now - pause_cmd_at)) -gt 2 ]; then
+                    if [ "$rep" = 4 ] && [ "$_tot" -gt 0 ] && [ $((now - pause_cmd_at)) -gt 2 ] && [ $((now - rx_at)) -le 3 ]; then
                         [ "$avrcp_pos" -ge 0 ] && [ "$_pos" -gt "$avrcp_pos" ] && { avrcp_media=1; mb_pending=0; }
                         avrcp_pos=$_pos
                     fi ;;
                 *"ON_PAUSE_MUSIC"*) pause_cmd_at=$now; rx_n=0; avrcp_media=0; avrcp_pos=-1; mb_pending=0 ;;
-                *"audio_pause a2dp"*|*"a2dp_player_stop(): succ"*|*"avrcp disconnect"*) rx_n=0; avrcp_media=0; avrcp_pos=-1; mb_pending=0 ;;
-                *"gap connect event: 0"*) hfst=1; av=0; rep=1; rx_n=0; pause_cmd_at=-100; avrcp_media=0; avrcp_pos=-1; mb_pending=0 ;;
+                *"audio_pause a2dp"*|*"a2dp_player_stop(): succ"*|*"avrcp disconnect"*) rx_n=0; dip_hi_tx=0; avrcp_media=0; avrcp_pos=-1; mb_pending=0 ;;
+                *"gap connect event: 0"*) hfst=1; av=0; rep=1; rx_n=0; dip_hi_tx=0; pause_cmd_at=-100; avrcp_media=0; avrcp_pos=-1; mb_pending=0 ;;
+                *"uart send: "*)
+                    a=${line##*send: }; a=${a%% *}; a=${a#"${a%%[!0]*}"}
+                    case "$a" in ''|*[!0-9]*) a=0 ;; esac
+                    tx_last=$a ;;
                 *"uart recv: "*)
                     a=${line##*recv: }; a=${a%% *}; a=${a#"${a%%[!0]*}"}
                     case "$a" in ''|*[!0-9]*) a=0 ;; esac
                     rx_last=$a
-                    if [ "$a" -ge "$BT_RX_STREAM" ]; then rx_n=$((rx_n + 1)); rx_at=$now; else rx_n=0; fi ;;
+                    if [ "$a" -ge "$BT_RX_STREAM" ]; then
+                        rx_n=$((rx_n + 1)); rx_at=$now
+                    else
+                        rx_n=0
+                        [ $((now - rx_at)) -gt 3 ] && { avrcp_media=0; avrcp_pos=-1; }
+                    fi ;;
                 *"a2dp 5s: "*)
                     a=${line##*5s: }; a=${a%% *}
                     case "$a" in ''|*[!0-9]*) a=0 ;; esac
@@ -570,12 +582,29 @@ start_bt_profile_watch() {
                         log "BT_A2DP_STALL out=$a byte/s"
                     fi
                     if [ "$armed" = 1 ] && [ "$stall_at" = 0 ] && [ "$a" -lt 165000 ] && [ $((now - player_start_at)) -ge 10 ] && [ $((now - rx_at)) -le 6 ]; then
-                        log "BT_A2DP_DIP out=$a rx=$rx_last"
+                        log "BT_A2DP_DIP out=$a rx=$rx_last tx=$tx_last"
+                        # Degraded ACL link (e.g. failed Master->Slave role switch / 3-slot 2-DH3
+                        # fragmentation) sends ~2x smaller packets (uart send >= 850 byte/s instead
+                        # of ~625 byte/s) and drops ~10% of audio continuously even at close range.
+                        if [ "$tx_last" -ge 850 ] && [ "$rx_last" -ge "$BT_RX_STREAM" ]; then
+                            dip_hi_tx=$((dip_hi_tx + 1))
+                        else
+                            dip_hi_tx=0
+                        fi
+                    elif [ "$a" -ge 165000 ]; then
+                        dip_hi_tx=0
                     fi ;;
                 # Music-only: com.carsyso.bluetooth (XQBluetooth) mutes Bluetooth music (AT#VA) when
                 # the calls link drops and only unmutes for a phone it sees as connected (calls
                 # link), so the phone's stream arrives but sdsdk816 drops it ("A2dp mute!!!!").
-                *"a2dp_player_start(int, int, int): start succ"*) want_unmute=1; player_start_at=$now ;;
+                *"a2dp_player_start(int, int, int): start succ"*)
+                    want_unmute=1; player_start_at=$now
+                    for _p in $(pidof sdsdk816 2>/dev/null); do
+                        case " $bt_reniced_pid " in
+                            *" $_p "*) ;;
+                            *) "$BUSYBOX" renice -n -10 "$_p" 2>/dev/null || true; bt_reniced_pid="$bt_reniced_pid $_p" ;;
+                        esac
+                    done ;;
                 *"A2dp mute!!!!"*) want_unmute=1 ;;
             esac
             [ "$armed" = 1 ] || continue
@@ -587,7 +616,19 @@ start_bt_profile_watch() {
                 [ "$rep" != 1 ] && [ "$rx_n" -ge 3 ] && [ $((now - rx_at)) -le 3 ] &&
                     [ $((now - pause_cmd_at)) -gt 6 ] && stream=1 ;;
             esac
-            if [ "$rep" = 1 ]; then n=1; elif [ "$rep" = 4 ] || [ "$stream" = 1 ]; then n=4; else n=$rep; fi
+            # Only report BT music PLAYING (n=4) when BT A2DP is actually streaming (or just
+            # opened a2dp_player_start within 3s); ignore AVRCP-only PLAYING echoes while the phone
+            # streams audio over AirPlay / AirPods / phone speaker (uart recv ~70 B/s), otherwise
+            # MdMain.arbitrateMusic() sends AT#MB over Bluetooth and pauses the AirPlay playback!
+            if [ "$rep" = 1 ]; then
+                n=1
+            elif [ "$stream" = 1 ] || { [ "$rep" = 4 ] && { [ $((now - rx_at)) -le 3 ] || [ $((now - player_start_at)) -le 3 ]; }; }; then
+                n=4
+            elif [ "$rep" = 4 ]; then
+                n=3
+            else
+                n=$rep
+            fi
             [ "$n" != "$mu" ] && { mu_prev=$mu; mu=$n; }
             # replayed history ends at the arm line: its last state is not a fresh change
             [ "$arming" = 1 ] && { mu_prev=$mu; arming=0; }
@@ -656,6 +697,29 @@ start_bt_profile_watch() {
                     goc_cmd "CC$addr"
                 fi
                 tries=0
+            fi
+            # Auto-heal a degraded ACL link (3 consecutive 5s dips with fragmented uart send >= 850):
+            # tear down and reconnect A2DP so the phone can negotiate a clean 5-slot (2-DH5) link.
+            if [ "$dip_hi_tx" -ge 3 ] && [ "$heal_tries" -lt 2 ] && [ $((now - heal_at)) -ge 120 ] && [ -n "$addr" ]; then
+                case "$hfst" in
+                    4|5|6) ;;
+                    *)
+                        idx=$(goc_index "$addr")
+                        if [ -n "$idx" ] || [ "$mode" != "media" ]; then
+                            dip_hi_tx=0
+                            heal_at=$now
+                            heal_tries=$((heal_tries + 1))
+                            log "BT_A2DP_DEGRADED_LINK try=$heal_tries rx=$rx_last tx=$tx_last (reconnecting A2DP)"
+                            goc_cmd SE
+                            sleep 2
+                            if [ "$mode" = "media" ] && [ -n "$idx" ]; then
+                                goc_cmd "DC$idx"
+                            else
+                                goc_cmd "CC$addr"
+                            fi
+                            ( sleep 4; goc_cmd VB; goc_cmd MS ) &
+                        fi ;;
+                esac
             fi
         done < "$fifo"
     ) &
