@@ -37,7 +37,7 @@ mkdir -p "$BUILD/res-compiled" "$BUILD/gen" "$BUILD/classes" "$BUILD/dex"
   -classpath "$ANDROID_JAR" \
   -d "$BUILD/classes" \
   "$BUILD/gen/com/tbox/usbswitch/R.java" \
-  "$APP/src/com/tbox/usbswitch/MainActivity.java"
+  $(find "$APP/src" -name "*.java" | sort)
 
 "$BT/d8" \
   --min-api 24 \

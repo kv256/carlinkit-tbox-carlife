@@ -99,6 +99,14 @@
     fi
   fi
 
+  # Safety net: if tbox_carlife was not mounted (so carlife-daemon.sh is not running) while the
+  # user is in phone music-only mode, unmute goc A2DP once so XQBluetooth's AT#VA does not leave
+  # Bluetooth music permanently silent.
+  if [ "$MOD_MOUNTED" != "1" ] && [ "$(getprop persist.tbox.carlife.bt.phone 2>/dev/null)" = "media" ] && [ -e /dev/goc_serial ]; then
+    printf 'AT#VB\r\n' > /dev/goc_serial 2>/dev/null || true
+    slog "BT_UNMUTE_FALLBACK sent AT#VB (module not mounted)"
+  fi
+
   sleep 2
 
   settings put global force_resizable_activities 1 >/dev/null 2>&1 || true
@@ -145,6 +153,13 @@
     am start -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1 || true
     slog "HOME_FALLBACK launcher3 enabled: TboxCarLauncher $reason"
   ) &
+
+  # Auto-start AirPlay Wi-Fi speaker foreground service when persist.tbox.carlife.airplay=1.
+  ap="$(getprop persist.tbox.carlife.airplay 2>/dev/null)"
+  if [ "$ap" = "1" ] || [ "$ap" = "true" ]; then
+    am start-foreground-service -n com.tbox.usbswitch/.airplay.AirPlayService -a com.tbox.usbswitch.airplay.START >/dev/null 2>&1 || true
+    slog "AIRPLAY_START persist.tbox.carlife.airplay=$ap"
+  fi
 
   while true; do
     if service check activity 2>/dev/null | grep -q "found"; then
