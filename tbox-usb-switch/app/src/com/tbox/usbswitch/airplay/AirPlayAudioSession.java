@@ -13,6 +13,10 @@ import java.net.InetAddress;
 import java.net.SocketTimeoutException;
 import java.util.Arrays;
 
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+
 /**
  * AirPlay 1 (RAOP) UDP RTP audio receiver, retransmit controller, NTP timing responder,
  * sequence-indexed jitter buffer, and Android AudioTrack (USAGE_MEDIA) playback engine.
@@ -43,8 +47,16 @@ public final class AirPlayAudioSession {
     private final int clientTimingPort;
     private final byte[] aesKey;
     private final byte[] aesIv;
+    private final Cipher aesCipher;
+    private final SecretKeySpec aesKeySpec;
+    private final IvParameterSpec aesIvSpec;
+    private final byte[] decodeScratch;
     private final AlacDecoder decoder;
     private final PlaybackListener playbackListener;
+    private long statRxPkts;
+    private long statResentPkts;
+    private long statLateSilences;
+    private long statLastLogMs;
 
     private final DatagramSocket audioSocket;
     private final DatagramSocket controlSocket;
@@ -75,6 +87,16 @@ public final class AirPlayAudioSession {
         this.clientTimingPort = clientTimingPort;
         this.aesKey = AirPlayCrypto.cloneKeyOrNull(aesKey);
         this.aesIv = AirPlayCrypto.cloneKeyOrNull(aesIv);
+        if (this.aesKey != null && this.aesIv != null) {
+            this.aesCipher = Cipher.getInstance("AES/CBC/NoPadding");
+            this.aesKeySpec = new SecretKeySpec(this.aesKey, "AES");
+            this.aesIvSpec = new IvParameterSpec(this.aesIv);
+        } else {
+            this.aesCipher = null;
+            this.aesKeySpec = null;
+            this.aesIvSpec = null;
+        }
+        this.decodeScratch = new byte[Math.max(4096, decoder.getFrameLength() * 4 + 64)];
         this.decoder = decoder;
         this.playbackListener = playbackListener;
 
@@ -273,79 +295,82 @@ public final class AirPlayAudioSession {
         int payloadLen = len - 12;
         if (payloadLen <= 0) return;
 
-        // Decrypt and decode outside ringLock? Decoder uses internal buffers, so synchronize on decoder
-        byte[] decoded;
+        // Decrypt and decode in-place under decoder lock (zero per-packet heap allocation)
         int pcmLen;
         synchronized (decoder) {
             try {
-                if (aesKey != null && aesIv != null) {
-                    AirPlayCrypto.decryptAudioPacket(aesKey, aesIv, data, payloadOff, payloadLen);
+                if (aesCipher != null) {
+                    int blocksLen = payloadLen & ~15;
+                    if (blocksLen > 0) {
+                        aesCipher.init(Cipher.DECRYPT_MODE, aesKeySpec, aesIvSpec);
+                        aesCipher.doFinal(data, payloadOff, blocksLen, data, payloadOff);
+                    }
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "decryptAudioPacket failed seq=" + seq + ": " + t);
                 return;
             }
-            Slot target = ring[seq & RING_MASK];
-            decoded = new byte[target.pcm.length];
-            pcmLen = decoder.decode(data, payloadOff, payloadLen, decoded);
+            pcmLen = decoder.decode(data, payloadOff, payloadLen, decodeScratch);
             if (pcmLen <= 0) return;
-        }
 
-        int resendStart = -1;
-        int resendCount = 0;
+            int resendStart = -1;
+            int resendCount = 0;
 
-        synchronized (ringLock) {
-            if (!hasSeq) {
-                if (flushMinSeq >= 0 && seqDiff(seq, flushMinSeq) < 0) {
-                    return; // drop stale in-flight packet older than FLUSH seq
-                }
-                flushMinSeq = -1;
-                hasSeq = true;
-                readSeq = seq;
-                writeSeq = seq;
-                buffering = true;
-                flushed = false;
-            } else {
-                int diffFromRead = seqDiff(seq, readSeq);
-                if (diffFromRead < 0) {
-                    // Too old (already played)
-                    return;
-                }
-                if (diffFromRead >= RING_SIZE - 4) {
-                    // Huge jump (e.g. seek without FLUSH): reset ring around new seq
-                    for (Slot s : ring) s.ready = false;
+            synchronized (ringLock) {
+                statRxPkts++;
+                if (isResent) statResentPkts++;
+                if (!hasSeq) {
+                    if (flushMinSeq >= 0 && seqDiff(seq, flushMinSeq) < 0) {
+                        return; // drop stale in-flight packet older than FLUSH seq
+                    }
+                    flushMinSeq = -1;
+                    hasSeq = true;
                     readSeq = seq;
                     writeSeq = seq;
                     buffering = true;
+                    flushed = false;
                 } else {
-                    int gap = seqDiff(seq, writeSeq);
-                    if (gap > 1 && gap <= 32 && !isResent) {
-                        resendStart = (writeSeq + 1) & 0xffff;
-                        resendCount = gap - 1;
+                    int diffFromRead = seqDiff(seq, readSeq);
+                    if (diffFromRead < 0) {
+                        // Too old (already played)
+                        return;
                     }
-                    if (gap > 0) {
+                    if (diffFromRead >= RING_SIZE - 4) {
+                        // Huge jump (e.g. seek without FLUSH): reset ring around new seq
+                        for (Slot s : ring) s.ready = false;
+                        readSeq = seq;
                         writeSeq = seq;
+                        buffering = true;
+                    } else {
+                        int gap = seqDiff(seq, writeSeq);
+                        if (gap > 1 && gap <= 32 && !isResent) {
+                            resendStart = (writeSeq + 1) & 0xffff;
+                            resendCount = gap - 1;
+                        }
+                        if (gap > 0) {
+                            writeSeq = seq;
+                        }
                     }
                 }
+
+                Slot slot = ring[seq & RING_MASK];
+                if (slot.pcm.length < pcmLen) {
+                    slot.pcm = new byte[pcmLen];
+                }
+                System.arraycopy(decodeScratch, 0, slot.pcm, 0, pcmLen);
+                slot.pcmLen = pcmLen;
+                slot.seq = seq;
+                slot.ready = true;
+
+                if (buffering && seqDiff(writeSeq, readSeq) >= PREBUFFER_PACKETS) {
+                    buffering = false;
+                }
+                ringLock.notifyAll();
             }
 
-            Slot slot = ring[seq & RING_MASK];
-            if (slot.pcm.length < pcmLen) {
-                slot.pcm = new byte[pcmLen];
+            if (resendStart >= 0 && resendCount > 0) {
+                sendResendRequest(resendStart, resendCount);
             }
-            System.arraycopy(decoded, 0, slot.pcm, 0, pcmLen);
-            slot.pcmLen = pcmLen;
-            slot.seq = seq;
-            slot.ready = true;
-
-            if (buffering && seqDiff(writeSeq, readSeq) >= PREBUFFER_PACKETS) {
-                buffering = false;
-            }
-            ringLock.notifyAll();
-        }
-
-        if (resendStart >= 0 && resendCount > 0) {
-            sendResendRequest(resendStart, resendCount);
         }
     }
 
@@ -432,6 +457,7 @@ public final class AirPlayAudioSession {
                     readSeq = (readSeq + 1) & 0xffff;
                 } else {
                     // Packet still missing after wait: emit one frame of silence and advance
+                    statLateSilences++;
                     pcmLen = silence.length;
                     System.arraycopy(silence, 0, outBuf, 0, pcmLen);
                     readSeq = (readSeq + 1) & 0xffff;
@@ -481,6 +507,22 @@ public final class AirPlayAudioSession {
                         trackPlaying = true;
                     }
                     at.write(outBuf, 0, pcmLen);
+                    long nowMs = System.currentTimeMillis();
+                    if (statLastLogMs == 0L) {
+                        statLastLogMs = nowMs;
+                    } else if (nowMs - statLastLogMs >= 10000L) {
+                        int depth;
+                        long rx, res, late;
+                        synchronized (ringLock) {
+                            depth = hasSeq ? seqDiff(writeSeq, readSeq) : 0;
+                            rx = statRxPkts;
+                            res = statResentPkts;
+                            late = statLateSilences;
+                        }
+                        statLastLogMs = nowMs;
+                        Log.i(TAG, "AirPlay stats: rx=" + rx + " resent=" + res
+                                + " late=" + late + " buf=" + depth);
+                    }
                 } catch (Throwable t) {
                     if (running) Log.w(TAG, "AudioTrack write error: " + t);
                 }

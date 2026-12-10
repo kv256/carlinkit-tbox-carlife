@@ -453,9 +453,11 @@ public class LauncherActivity extends Activity {
             public void onOpenMediaSource(String packageName) {
                 if (TextUtils.isEmpty(packageName)
                     || "com.carsyso.bluetooth".equals(packageName)
-                    || "com.android.bluetooth".equals(packageName)) {
-                    // When only BT music (A2DP) is connected without HFP, stock BT music app falsely shows disconnected;
-                    // keep playback smooth right from this widget!
+                    || "com.android.bluetooth".equals(packageName)
+                    || "com.tbox.airplay".equals(packageName)
+                    || "com.tbox.usbswitch".equals(packageName)) {
+                    // Phone-driven audio sources (BT / AirPlay): toggle play/pause right from the card
+                    // instead of replacing the center navigation viewport with a settings screen.
                     mediaHub.playPause();
                     return;
                 }

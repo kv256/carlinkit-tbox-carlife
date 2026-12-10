@@ -206,6 +206,10 @@ public final class MediaHub implements MediaNotificationListener.Callback, TechB
         refreshCombinedState();
     }
 
+    private static boolean isAirPlayPackage(String pkg) {
+        return "com.tbox.airplay".equals(pkg) || "com.tbox.usbswitch".equals(pkg);
+    }
+
     private void refreshCombinedState() {
         MediaController localPlaying = null;
         MediaController localRecent = null;
@@ -214,7 +218,7 @@ public final class MediaHub implements MediaNotificationListener.Callback, TechB
         for (MediaController mc : tracked) {
             PlaybackState pb = mc.getPlaybackState();
             int st = pb != null ? pb.getState() : PlaybackState.STATE_NONE;
-            boolean isAirPlay = "com.tbox.usbswitch".equals(mc.getPackageName());
+            boolean isAirPlay = isAirPlayPackage(mc.getPackageName());
             if (isAirPlay && st != PlaybackState.STATE_ERROR && st != PlaybackState.STATE_NONE) {
                 airPlayCtrl = mc;
             }
@@ -243,7 +247,7 @@ public final class MediaHub implements MediaNotificationListener.Callback, TechB
 
         state.btA2dpConnected = btConnected;
 
-        boolean airPlayPlaying = localPlaying != null && "com.tbox.usbswitch".equals(localPlaying.getPackageName());
+        boolean airPlayPlaying = localPlaying != null && isAirPlayPackage(localPlaying.getPackageName());
 
         // Priority:
         // 0. AirPlay Wi-Fi speaker actively playing (takes precedence over BT AVRCP echo from the same phone)
@@ -341,14 +345,14 @@ public final class MediaHub implements MediaNotificationListener.Callback, TechB
         state.hasSession = true;
         state.isBluetoothSource = "com.carsyso.bluetooth".equals(pkg) || "com.android.bluetooth".equals(pkg);
         state.packageName = pkg;
-        boolean isAirPlay = "com.tbox.usbswitch".equals(pkg);
-        state.sourceLabel = isAirPlay ? "Wi-Fi 音响" : UiUtil.getAppLabel(ctx, pkg);
-        // If AirPlay has not received DMAP text metadata yet, borrow the phone's live AVRCP title/artist.
-        if (isAirPlay && ("AirPlay 播放中".equals(title) || TextUtils.isEmpty(title))
+        boolean isAirPlay = isAirPlayPackage(pkg);
+        state.sourceLabel = isAirPlay ? "AirPlay" : UiUtil.getAppLabel(ctx, pkg);
+        // If AirPlay has not received text metadata yet, borrow the phone's live AVRCP title/artist.
+        if (isAirPlay && ("AirPlay 播放中".equals(title) || "Tbox-AirPlay".equals(title) || TextUtils.isEmpty(title))
                 && btSnap != null && !TextUtils.isEmpty(btSnap.title)) {
             title = btSnap.title;
-            if ("Wi-Fi 音响".equals(artist) || TextUtils.isEmpty(artist)) {
-                artist = !TextUtils.isEmpty(btSnap.artist) ? btSnap.artist : "Wi-Fi 音响";
+            if ("AirPlay".equals(artist) || "Wi-Fi 音响".equals(artist) || "AirPlay 2".equals(artist) || TextUtils.isEmpty(artist)) {
+                artist = !TextUtils.isEmpty(btSnap.artist) ? btSnap.artist : "AirPlay";
             }
             if (duration <= 0 && btSnap.durationMs > 0) {
                 duration = btSnap.durationMs;

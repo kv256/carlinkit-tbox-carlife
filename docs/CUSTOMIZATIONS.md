@@ -117,3 +117,25 @@
     1. 反编译盒子 `/vendor/lib/hw/audio.primary.msm8953.so` 证实 `start_input_stream()`（`0xe248`）被原厂硬编码为无条件 `pcm_open(1, 1, PCM_IN)`（`/dev/snd/pcmC1D1c`，CarPlay 虚拟回环），完全不走 `select_devices()` / `BT_SCO_MIC`，因此盒子侧无法经 `QCOM-BTD` HFP SCO 采集车机麦克风；
     2. 威飒车机对 `QCOM-BTD` 发起的虚拟通话 eSCO 在建链 12–24ms 后均主动发送 `HCI_Disconnect (0x13 Remote User Terminated Connection)`。
     - 结论：使用盒子蓝牙电话（手机连盒子）时固定使用 **`call=usb`**（下行 USB + 上行车机麦 USB + 盒子 `sdsdk816` 内置 WebRTC APM 回声消除）；若需原车蓝牙通话，直接将手机连接威飒原车蓝牙并把 `电话音频` 设为 `蓝牙`（免 CarLife 接管）。
+
+---
+
+## 7. 独立 AirPlay 2 无线音响与单射频 Wi-Fi 音频根因（2026-12-10）
+
+为彻底替代不稳定的蓝牙 A2DP 链路并解决 AirPlay 1（RAOP）切 App 易断连与无原生远控问题，新增独立自启应用 `tbox-airplay/`（`com.tbox.airplay`，图标「AirPlay 音响」）：
+
+- **静态 `aarch64-linux-musl` AirPlay 2 引擎**：
+  - `shairport-sync` 依赖 `pthread_cancel`/`pthread_cleanup_push`（Android Bionic 缺失），通过 ARM64 Alpine 容器静态编译 `libnqptp.so`（130 KB，重定向 `shm_open` 至 `$TBOX_SHM_DIR`、去 `MAP_LOCKED`）与 `libshairport_sync.so`（6.2 MB，内置精简 FFmpeg 7.1 AAC+ALAC、SoXR、OpenSSL、libsodium、libgcrypt、libplist 及直连 `/dev/socket/mdnsd` 的 AOSP Android 9 `mDNSResponder` clientstub），零动态库依赖直接打包进 APK `lib/arm64-v8a/`。
+  - 关键上游补丁（见 `tbox-airplay/build_native.sh`）：
+    1. 修复 `shairport-sync 5.8` `rtsp.c` 在流级 `TEARDOWN` 后未将 `connection_state` 从 `connection_phase_two_setup_done` 复位回 `connection_phase_one_setup_done`，导致首次连接或 YouTube Music（Buffered Audio）↔ YouTube（Realtime Audio）切换时 `unexpected second phase` 断连；
+    2. 新增 `TBOX_STDIN_REMOTE=1` 标准输入远控线程调用 `remote_simple_command()` 对接 Android `MediaSession` 播放/暂停/上下曲；
+    3. 在 `metadata_hub_handle_command_plist.c` 补充向元数据管道推送 `ssnc/elap`（已播毫秒，暂停态冻结），配合 `core/astm`（总时长）实现桌面音乐卡片精准进度条与拖动同步。
+- **Android 9 `mdnsd` 保活与 `nqptp` 托管**：
+  - `NsdService` 在无 Java `NsdManager` 注册客户端时会执行 `ctl.stop mdnsd`，`AirPlay2Service` 注册占位 `_tboxap2._tcp.` 保活句柄使 `mdnsd` 长期在线；
+  - `libnqptp.so` 作为独立常驻受控 Root 进程启动（绑定 IEEE 1588 PTPv2 特权端口 UDP 319/320 与控制口 9000），避免短命 `su -c "nohup ... &"` 退出时被回收导致 `shairport-sync` 回退至 AirPlay 1。
+- **单射频 Wi-Fi 周期性卡顿根因与治理**：
+  - 实测日志 1:1 证实：每隔 12–30 秒的音频断流均发生在 `com.autonavi.amapauto` 与 `com.aispeech.lyra.daemon` 调用 `WifiManager.startScan()` 之后约 1.4–1.8 秒——盒子单射频 1×1 `wlan0` 全频段离信道扫描耗时约 2.3 秒，叠加默认 `wlan0 power_save on` 导致实时 Wi-Fi 音频流与桌面试听流同步饥饿。
+  - `AirPlay2Service` 启动引擎时通过 `iw dev wlan0 set power_save off` 与 `appops set <pkg> WIFI_SCAN/CHANGE_WIFI_STATE ignore` 抑制上述两项后台 Wi-Fi 扫描（不影响硬件 GPS 定位、联网与系统设置手动搜 Wi-Fi，显式停服时自动恢复）；实测屏蔽后连续播放 5+ 分钟 `AudioFlinger` 欠载数保持 `0`。
+- **低时延动态 `AudioTrack` 引擎（`PcmAudioEngine`）**：
+  - `sps.conf` 设置 `audio_backend_buffer_desired_length_in_seconds = 0.2`（替代 `stdout` 后端 1.0 s 默认值）、`pend`/`pfls` 即时 `flush()`、150 ms 预缓冲与 ±6/+24/-18 Hz 时钟漂移伺服；
+  - `AudioTrack` 改为起播按需创建/空闲释放，并配合 `AudioDeviceCallback` 在 `r_submix`（CarLife USB 或桌面试听 `AudioTap`）建连/重建时自动无缝重开音轨，避免粘在空输出线程导致无声。

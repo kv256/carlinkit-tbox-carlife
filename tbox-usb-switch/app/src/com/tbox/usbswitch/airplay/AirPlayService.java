@@ -9,6 +9,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.graphics.Bitmap;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
@@ -68,6 +71,9 @@ public final class AirPlayService extends Service implements AirPlayRtspServer.L
     private WifiManager.MulticastLock multicastLock;
 
     private MediaSession mediaSession;
+    private AudioManager audioManager;
+    private AudioFocusRequest audioFocusRequest;
+    private boolean hasAudioFocus = false;
     private String metaTitle = "";
     private String metaArtist = "";
     private String metaAlbum = "";
@@ -145,6 +151,7 @@ public final class AirPlayService extends Service implements AirPlayRtspServer.L
         hwAddr = resolveHwAddr();
         nsdManager = (NsdManager) getSystemService(Context.NSD_SERVICE);
         acquireWifiLocks();
+        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         setupMediaSession();
 
         try {
@@ -180,6 +187,7 @@ public final class AirPlayService extends Service implements AirPlayRtspServer.L
         sStreaming = false;
         sListenPort = 0;
         handler.removeCallbacksAndMessages(null);
+        abandonAirPlayAudioFocus();
         try { unregisterReceiver(netReceiver); } catch (Throwable ignored) {}
         stopDacpDiscovery();
         unregisterNsd();
@@ -262,6 +270,63 @@ public final class AirPlayService extends Service implements AirPlayRtspServer.L
         }
     };
 
+    private final AudioManager.OnAudioFocusChangeListener audioFocusListener = new AudioManager.OnAudioFocusChangeListener() {
+        @Override
+        public void onAudioFocusChange(int focusChange) {
+            if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
+                hasAudioFocus = false;
+                if (isPlaying || sStreaming) {
+                    Log.i(TAG, "AudioFocus lost to another box app -> pausing AirPlay via DACP");
+                    userPauseHoldUntilMs = SystemClock.elapsedRealtime() + 2000L;
+                    handler.removeCallbacks(playConfirmTimeout);
+                    sStreaming = false;
+                    isPlaying = false;
+                    publishPlaybackState(false);
+                    updateNotification("已暂停 · " + SPEAKER_NAME);
+                    sendDacpCommand("pause", false);
+                }
+            }
+        }
+    };
+
+    private void requestAirPlayAudioFocus() {
+        if (audioManager == null || hasAudioFocus) return;
+        try {
+            int res;
+            if (Build.VERSION.SDK_INT >= 26) {
+                if (audioFocusRequest == null) {
+                    audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                            .setAudioAttributes(new AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                    .build())
+                            .setOnAudioFocusChangeListener(audioFocusListener, handler)
+                            .build();
+                }
+                res = audioManager.requestAudioFocus(audioFocusRequest);
+            } else {
+                res = audioManager.requestAudioFocus(audioFocusListener,
+                        AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+            }
+            hasAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
+            Log.i(TAG, "AirPlay AudioFocus requested -> granted=" + hasAudioFocus);
+        } catch (Throwable t) {
+            Log.w(TAG, "requestAirPlayAudioFocus failed: " + t);
+        }
+    }
+
+    private void abandonAirPlayAudioFocus() {
+        if (audioManager == null || !hasAudioFocus) return;
+        hasAudioFocus = false;
+        try {
+            if (Build.VERSION.SDK_INT >= 26 && audioFocusRequest != null) {
+                audioManager.abandonAudioFocusRequest(audioFocusRequest);
+            } else {
+                audioManager.abandonAudioFocus(audioFocusListener);
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private void setupMediaSession() {
         mediaSession = new MediaSession(this, "TboxAirPlay");
         mediaSession.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
@@ -282,6 +347,7 @@ public final class AirPlayService extends Service implements AirPlayRtspServer.L
                 handler.removeCallbacks(playConfirmTimeout);
                 sStreaming = false;
                 isPlaying = false;
+                abandonAirPlayAudioFocus();
                 publishPlaybackState(false);
                 updateNotification("已暂停 · " + SPEAKER_NAME);
                 sendDacpCommand("pause", false);
@@ -400,6 +466,11 @@ public final class AirPlayService extends Service implements AirPlayRtspServer.L
         sStreaming = playing;
         isPlaying = playing;
         handler.post(() -> {
+            if (playing) {
+                requestAirPlayAudioFocus();
+            } else {
+                abandonAirPlayAudioFocus();
+            }
             if (mediaSession == null) return;
             mediaSession.setActive(playing || !metaTitle.isEmpty());
             publishMetadata();
@@ -463,6 +534,7 @@ public final class AirPlayService extends Service implements AirPlayRtspServer.L
             stopDacpDiscovery();
         }
         handler.post(() -> {
+            abandonAirPlayAudioFocus();
             if (mediaSession == null) return;
             publishPlaybackState(false);
             if (!keepPausedSession) {

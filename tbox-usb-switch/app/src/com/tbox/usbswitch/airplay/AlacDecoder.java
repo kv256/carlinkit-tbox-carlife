@@ -313,7 +313,7 @@ public final class AlacDecoder {
      * Adaptive Golomb-Rice entropy decoder (dyn_decomp in Apple ALAC).
      */
     private void entropyDecode(int[] out, int numSamples, int bitSize, int pbFactor) {
-        int history = 128;
+        int history = riceInitialHistory;
         int kb = riceKModifier;
         int kMask = (1 << kb) - 1;
         int pb = (pbFactor * riceHistoryMult) >> 2;
@@ -400,7 +400,7 @@ public final class AlacDecoder {
             out[i] = signExtend(out[i - 1] + in[i], chanBits);
         }
 
-        int denHalf = 1 << (denShift - 1);
+        int denHalf = denShift > 0 ? (1 << (denShift - 1)) : 0;
         for (int i = numActive + 1; i < num; i++) {
             int top = out[i - numActive - 1];
             int sum = denHalf;

@@ -522,16 +522,35 @@ public class MainActivity extends Activity {
                    : "电话 → 经盒子 USB（立即重连手机：音乐+电话）");
     }
 
+    private boolean hasStandaloneAirPlay2() {
+        try {
+            getPackageManager().getPackageInfo("com.tbox.airplay", 0);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private void setAirPlayEnabled(boolean enable) {
         if (!ensureRootOrPrompt()) return;
-        if (enable) {
-            AirPlayService.startService(this);
-        } else {
+        boolean standalone = hasStandaloneAirPlay2();
+        if (standalone) {
             AirPlayService.stopService(this);
+            String svcCmd = enable
+                    ? "am start-foreground-service -n com.tbox.airplay/.AirPlay2Service -a com.tbox.airplay.START"
+                    : "am start-foreground-service -n com.tbox.airplay/.AirPlay2Service -a com.tbox.airplay.STOP";
+            runRootCommand("setprop " + PROP_AIRPLAY + " " + (enable ? "1" : "0") + "; " + svcCmd,
+                    enable ? "AirPlay 2 音响已开启" : "AirPlay 2 音响已关闭");
+        } else {
+            if (enable) {
+                AirPlayService.startService(this);
+            } else {
+                AirPlayService.stopService(this);
+            }
+            runRootCommand("setprop " + PROP_AIRPLAY + " " + (enable ? "1" : "0"),
+                    enable ? ("Wi-Fi 音响已开启：" + AirPlayService.SPEAKER_NAME)
+                           : "Wi-Fi 音响已关闭");
         }
-        runRootCommand("setprop " + PROP_AIRPLAY + " " + (enable ? "1" : "0"),
-                enable ? ("Wi-Fi 音响已开启：" + AirPlayService.SPEAKER_NAME)
-                       : "Wi-Fi 音响已关闭");
     }
 
     private void styleChoice(String[] values, TextView[] btns, String v, String def) {
@@ -688,7 +707,10 @@ public class MainActivity extends Activity {
             String pBtPhone = getProp(PROP_BT_PHONE);
             String pAirPlay = getProp(PROP_AIRPLAY);
             boolean airPlayWanted = "1".equals(pAirPlay) || "true".equalsIgnoreCase(pAirPlay);
-            if (airPlayWanted && !AirPlayService.isRunning()) {
+            boolean standaloneAp2 = hasStandaloneAirPlay2();
+            if (standaloneAp2 && AirPlayService.isRunning()) {
+                mainHandler.post(() -> AirPlayService.stopService(MainActivity.this));
+            } else if (!standaloneAp2 && airPlayWanted && !AirPlayService.isRunning()) {
                 mainHandler.post(() -> AirPlayService.startService(MainActivity.this));
             }
             String usbState = getProp("sys.usb.state");

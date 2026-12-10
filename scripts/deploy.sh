@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Atomic non-destructive deploy to CPC200-Tbox over Wi-Fi ADB.
 # Usage:
-#   bash scripts/deploy.sh [--serial HOST:PORT] [--all | --jar | --module | --app | --launcher]
+#   bash scripts/deploy.sh [--serial HOST:PORT] [--all | --jar | --module | --app | --airplay | --launcher]
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -16,15 +16,17 @@ DO_JAR=1
 DO_DAEMON=1
 DO_MODULE=0
 DO_APP=0
+DO_AIRPLAY=0
 DO_LAUNCHER=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --serial|-s) SERIAL="$2"; shift 2 ;;
-    --all) DO_JAR=1; DO_DAEMON=1; DO_MODULE=1; DO_APP=1; DO_LAUNCHER=1; shift ;;
-    --jar) DO_JAR=1; DO_DAEMON=0; DO_MODULE=0; DO_APP=0; DO_LAUNCHER=0; shift ;;
+    --all) DO_JAR=1; DO_DAEMON=1; DO_MODULE=1; DO_APP=1; DO_AIRPLAY=1; DO_LAUNCHER=1; shift ;;
+    --jar) DO_JAR=1; DO_DAEMON=0; DO_MODULE=0; DO_APP=0; DO_AIRPLAY=0; DO_LAUNCHER=0; shift ;;
     --module) DO_MODULE=1; shift ;;
     --app) DO_APP=1; shift ;;
+    --airplay) DO_JAR=0; DO_DAEMON=0; DO_AIRPLAY=1; shift ;;
     --launcher) DO_JAR=0; DO_DAEMON=0; DO_LAUNCHER=1; shift ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
@@ -111,6 +113,13 @@ if [ "$DO_APP" = "1" ]; then
   APK="$REPO/tbox-usb-switch/build/TboxUsbSwitch.apk"
   [ -f "$APK" ] || bash "$REPO/tbox-usb-switch/build.sh"
   "$ADB" -s "$SERIAL" install -r "$APK"
+  "$ADB" -s "$SERIAL" shell "sync" || true
+fi
+
+if [ "$DO_AIRPLAY" = "1" ]; then
+  AP2_APK="$REPO/tbox-airplay/build/TboxAirPlay.apk"
+  [ -f "$AP2_APK" ] || bash "$REPO/tbox-airplay/build.sh"
+  "$ADB" -s "$SERIAL" install -r "$AP2_APK"
   "$ADB" -s "$SERIAL" shell "sync" || true
 fi
 

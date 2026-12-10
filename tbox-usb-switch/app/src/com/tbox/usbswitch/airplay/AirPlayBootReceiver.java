@@ -18,6 +18,11 @@ public final class AirPlayBootReceiver extends BroadcastReceiver {
         if (Intent.ACTION_BOOT_COMPLETED.equals(action)
                 || Intent.ACTION_LOCKED_BOOT_COMPLETED.equals(action)) {
             if (AirPlayService.isPropEnabled()) {
+                try {
+                    context.getPackageManager().getPackageInfo("com.tbox.airplay", 0);
+                    Log.i(TAG, "Standalone com.tbox.airplay installed -> skipping legacy AirPlay 1");
+                    return;
+                } catch (Throwable ignored) {}
                 Log.i(TAG, "persist.tbox.carlife.airplay=1 -> starting AirPlayService");
                 AirPlayService.startService(context);
             }

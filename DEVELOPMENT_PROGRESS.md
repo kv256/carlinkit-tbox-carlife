@@ -1,6 +1,6 @@
 # 开发进度跟踪
 
-> 最后更新：2026-12-10 · 分支 `feat/round9-bt-audio`（基于 `main` `5ddd4e3`，未合并）
+> 最后更新：2026-12-10 · 分支 `feat/airplay2-standalone`（基于 `main` `105d737`）
 >
 > 本文件只记录**当前状态与待办**：每轮改动后更新「当前迭代」「盒子部署状态」「上车验证清单」，完成的事项移入「历史里程碑」。
 > 根因分析与设计细节写在 [docs/CUSTOMIZATIONS.md](docs/CUSTOMIZATIONS.md)，逐轮交接记录在 [docs/HANDOFF.md](docs/HANDOFF.md)，部署方法见 [docs/DEPLOY.md](docs/DEPLOY.md)。
@@ -27,7 +27,8 @@
 | CarLife 模式下「原车」App 回到车机 | 🟡 | MdMain 发 `MSG_CMD_GO_TO_DESKTOP 0x10021`（经 `@tbox_carlife_md` 控制 socket，由 launcher 拦截 `com.ds.backcar`） |
 | 车机电话键（经盒子 USB 通话） | 🟡 | CarLife `PHONE_CALL/END/END_MUTE` → goc `CE/CF/CG`；已部署 |
 | CarLife 模式隐藏 MainAiBox | ✅ | Round 9 改为 `pm hide`：开机不再启动（无「设备未激活」），切模式数据不丢 |
-| Wi-Fi 音响（AirPlay 接收端） | 🏠 家中实测通过，待上车测热点 | `com.tbox.usbswitch` 内置前台服务 `AirPlayService`（`_raop._tcp` / `Tbox-AirPlay:5000`，纯 Java 位精确 ALAC 无损 + L16 PCM 解码、400 ms 抖动缓冲与丢包重传、`AudioTrack` 走 `USAGE_MEDIA` 自动经 CarLife USB 进车机、`MediaSession` 对接桌面音乐卡片与专辑封面 + DACP 远程控制）；`TboxUsbSwitch` v1.8 新增免重启开关（`persist.tbox.carlife.airplay`），开机自启。家中已实测 iPhone 控制中心发现与无损播放、切歌、暂停，并解决蓝牙 AVRCP 回声与 AirPlay 互踢及暂停乱切问题 |
+| AirPlay 2 独立无线音响（`TboxAirPlay`） | 🏠 桌面验证通过，待上车复测 | 独立自启 App `com.tbox.airplay`（图标「AirPlay 音响」），内置静态 `arm64-v8a` `libnqptp.so` + `libshairport_sync.so`（AirPlay 2 / PTP 校时 / 48 kHz `S16_LE` / SoXR / 原生 AP2 远控；已修上游 `rtsp.c` 二阶段 `SETUP` 状态回退与 `ssnc/elap` 进度元数据推送）。`PcmAudioEngine` 低时延零欠载（0.2 s 后端缓冲、150 ms 预缓冲、按需创建 `AudioTrack` + `AudioDeviceCallback` 路由切换自愈、±6/+24/-18 Hz 时钟伺服）；启动时自动关闭单射频 `wlan0` `power_save` 并屏蔽高德/思必驰后台离信道 `WIFI_SCAN`（实测 5+ 分钟 `AudioFlinger` 0 欠载）；桌面音乐卡片显示 `AirPlay`、封面/歌名/精准进度条/反控，点封面或歌名直接暂停/恢复；内置音量控制开关（默认固定满音量，兼容跟随手机并记忆音量）；`TboxUsbSwitch` 与 `tbox_vd_input.sh` 优先托管新版，旧版 AirPlay 1（已修 ALAC `history` 爆音与焦点仲裁）仅作无新版时回退 |
+| 桌面试听工具（`AudioTap`） | ✅ | `org.carlife.hulab.AudioTap`（1.28 s 异步队列防 Wi-Fi ADB 反压）+ `scripts/listen_tbox.sh` / `listen_tbox.bat`，可在电脑实时监听盒子 CarLife 媒体音轨 |
 | 开源发布准备 | 🔧 | 历史已清理（第 5 节）；待推送公开仓库 |
 
 ---
@@ -85,19 +86,20 @@ Codex 复审（`codex review --uncommitted`）：无问题。
 
 ## 3. 盒子部署状态
 
-**2026-12-10 10:19 部署（当前）**，旧版 `jar`/`daemon` 备份于 `/data/adb/carlife/*.r10.bak`（先前备份在 `pre-atnotif.bak/` 等）。本次部署含：高德 TTS 900 ms 尾音收尾 + `drainStop()`（`carlife-md-api28.jar`）、蓝牙退化 ACL 链路自动重连自愈 + `sdsdk816` `renice -10` + 蓝牙 AVRCP 需真实 A2DP 流门控防踢 AirPlay（`carlife-daemon.sh`）、内置 AirPlay 1 接收端与 `TboxUsbSwitch` v1.8 开关 + 暂停保活 DACP 会话（`TboxUsbSwitch.apk`）、音乐卡片暂停状态修复 + `VdInputBridge` 真实 A2DP 流门控 + `MediaHub` 暂停态锁定 Wi-Fi 音响防乱切（`TboxCarLauncher.apk` + `VdInputBridge` 已热重启生效）；已关闭盒子 `bluetooth_on=0`、`ble_scan_always_enabled=0`、`wifi_scan_always_enabled=0`、`persist.suding.bt.snoop.enable=0`，`persist.tbox.carlife.airplay=1`。当前模式 CarLife，`fps=30`。
+**2026-12-10 17:28 部署（当前）**，旧版 `jar`/`daemon` 备份于 `/data/adb/carlife/*.r10.bak`（先前备份在 `pre-atnotif.bak/` 等）。本次部署含：独立 AirPlay 2 应用 `TboxAirPlay.apk`（静态 `nqptp` + `shairport-sync` AirPlay 2、`PcmAudioEngine` 零欠载动态路由、`wlan0` 后台扫描与省电抑制、`astm/elap` 精准进度条、固定满音量/跟随手机双模式开关）、`TboxCarLauncher.apk`（音乐卡片标签改为 `AirPlay`、点封面/歌名改为直接暂停/恢复、识别 `com.tbox.airplay`）、`TboxUsbSwitch.apk`（优先托管独立 AirPlay 2 应用 + 旧版 AirPlay 1 ALAC 爆音与 `AudioFocus` 修复）、`tbox_vd_input.sh`（开机优先自启 `com.tbox.airplay`）以及 `carlife-md-api28.jar`（新增 `AudioTap` 异步缓冲桌面试听工具）。当前模式 CarLife，`fps=30`，`persist.tbox.carlife.airplay=1`。
 
 | 文件 | SHA-256 |
 | --- | --- |
-| `/data/adb/carlife/carlife-md-api28.jar` | `33ced9b6071d7e013b8c6704430258c5ff3aa961c8dbfe1316b66119b2074262` |
+| `/data/adb/carlife/carlife-md-api28.jar` | `9ddcaeb2a3164ebb4610d5b99efd2a2ad8338406aa0af91f48e660940123c8e1` |
 | `/data/adb/carlife/carlife-daemon.sh` | `54a880817431b2aabd4119dd1b32fbe02c611f246cba4179b16b2b0200918a60` |
 | `/data/adb/modules/tbox_carlife/post-fs-data.sh` | `3b4bcd4be939ff6a1d1e32d13df1cf86841e1188d1d5b8c685be45a39a277ab6` |
 | `/data/adb/modules/tbox_carlife/system.prop` | `ee8b11f6f921ac94498e29471ca8adcfc22f9a8731d3868a4677101a49dd4d62` |
 | `/data/adb/modules/tbox_carlife/system/bin/sdsdk816` | `49e56be4defc9b9f234b998494787e8acab37aa0a1187392532fcb941a39c0ee` |
 | `/data/adb/post-fs-data.d/tbox_rro_guard.sh` | `fe9d3d8ce0336f712a66bddc6e8cdc48b79d58c72e0093f63432d6c9b9f24556` |
-| `/data/adb/service.d/tbox_vd_input.sh` | `003f4a05f62ff936ffd43e697d6c3116f91a502a7afeb95a865c3d5d6c0ebabd` |
-| `…/priv-app/TboxCarLauncher/TboxCarLauncher.apk` | `4c7ae3476c95fb1ef5855d92c4f5d83afd87262d68cb4bbdcbb026f52c5c465e` |
-| `TboxUsbSwitch.apk` (v1.8, 内置 AirPlay) | `c8d085a8ead2cd6fd1eb8bb2d8fbb6c9b959f810af5b81004c3276b615961ab1` |
+| `/data/adb/service.d/tbox_vd_input.sh` | `b1c6d6f4a9054bead75f493944b7c496d355f74ed2113452097a5fd09b90d057` |
+| `…/priv-app/TboxCarLauncher/TboxCarLauncher.apk` | `42b95ee6f7bdc9757bf91dc02f47aa3280844f40ad22bfcb271248fa00984e61` |
+| `TboxAirPlay.apk` (v2.0, 独立 AirPlay 2 音响) | `ff252357f1a8eec1ff9ed606c19d4d8aa356b60dbbec008b9903fe3f322aff0a` |
+| `TboxUsbSwitch.apk` (v1.8) | `2ef44e1ff78eb12cf114a3aa92307155966a35e4cb866d038dd1d12611c86bf6` |
 
 此前 **2026-11-30 23:18** 部署备份于 `/data/adb/carlife/pre-btstream.bak/`。
 
@@ -135,7 +137,7 @@ Codex 复审（`codex review --uncommitted`）：无问题。
 - [ ] **蓝牙退化链路自愈（12-10）**：若某次连接出现近距离持续卡顿，观察约 15 s 后是否自动重连并恢复流畅（`daemon.log` 出现 `BT_A2DP_DEGRADED_LINK` 且 `BT_A2DP_DIP` 停止）。
 - [ ] **卡片状态（12-10）**：蓝牙音乐在手机或音乐卡片点击暂停后，卡片立即切换为暂停状态，不再在暂停后被静音 A2DP 尾流翻回「播放中」。
 - [ ] **高德导航尾音（12-10）**：多条高德播报（含短句与连续播报）末尾字完整听到，不再截断最后 `<1s`。
-- [ ] **Wi-Fi 音响 AirPlay（12-10）**：在 `USB 模式切换` 打开「Wi-Fi 音响」，分别在家庭 Wi-Fi 和车上 iPhone 个人热点下用控制中心选择 `Tbox-AirPlay` 播放音乐/YouTube，确认无损流畅出声、音乐卡片显示歌名与专辑封面、切歌暂停正常，并测试 iOS 快捷指令自动切换。
+- [ ] **独立 AirPlay 2 音响（12-10）**：上车经 iPhone 个人热点连接 `Tbox-AirPlay`，确认：1）开机后台自动启动且 CarLife USB 建链后 `AudioTrack` 自动切轨出声；2）连续行驶播放零卡顿、低时延、YouTube Music ↔ YouTube 切换不断连；3）右侧音乐卡片显示 `AirPlay`、封面/歌名/进度条准确，点封面/歌名直接暂停/恢复，盒子本地 YouTube 双向互斥正常；4）固定满音量模式下不受蓝牙低音量影响，方向盘/车机旋钮调音量顺畅。
 - [ ] **车机挂断键（Round 8，已随 jar 部署）**：经盒子 USB 通话时车机接听/挂断键生效，日志 `hu_phone_key`。
 - [ ] **MainAiBox（Round 9）**：切到 CarPlay 后原厂 CarPlay 能正常连接。
 - [ ] **系统 dock**：CarPlay 与 CarLife 模式下左侧都不再出现原厂 dock，桌面铺满全宽。

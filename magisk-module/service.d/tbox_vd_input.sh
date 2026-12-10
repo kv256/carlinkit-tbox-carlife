@@ -155,10 +155,16 @@
   ) &
 
   # Auto-start AirPlay Wi-Fi speaker foreground service when persist.tbox.carlife.airplay=1.
+  # Prefer standalone TboxAirPlay (AirPlay 2); fall back to legacy TboxUsbSwitch AirPlay 1.
   ap="$(getprop persist.tbox.carlife.airplay 2>/dev/null)"
   if [ "$ap" = "1" ] || [ "$ap" = "true" ]; then
-    am start-foreground-service -n com.tbox.usbswitch/.airplay.AirPlayService -a com.tbox.usbswitch.airplay.START >/dev/null 2>&1 || true
-    slog "AIRPLAY_START persist.tbox.carlife.airplay=$ap"
+    if pm path com.tbox.airplay >/dev/null 2>&1; then
+      am start-foreground-service -n com.tbox.airplay/.AirPlay2Service -a com.tbox.airplay.START >/dev/null 2>&1 || true
+      slog "AIRPLAY2_START persist.tbox.carlife.airplay=$ap"
+    else
+      am start-foreground-service -n com.tbox.usbswitch/.airplay.AirPlayService -a com.tbox.usbswitch.airplay.START >/dev/null 2>&1 || true
+      slog "AIRPLAY_START persist.tbox.carlife.airplay=$ap"
+    fi
   fi
 
   while true; do
