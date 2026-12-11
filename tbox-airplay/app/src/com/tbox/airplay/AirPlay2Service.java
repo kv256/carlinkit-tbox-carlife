@@ -17,6 +17,12 @@ import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.net.wifi.WifiManager;
@@ -32,6 +38,8 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -108,6 +116,11 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
 
     private WifiManager.WifiLock wifiLock;
     private WifiManager.MulticastLock multicastLock;
+    private ConnectivityManager connectivityManager;
+    private ConnectivityManager.NetworkCallback wifiNetworkCallback;
+    private volatile String lastWifiIpv4 = "";
+    private volatile String launchedWifiIpv4 = "";
+    private volatile int engineGen = 0;
     private NsdManager nsdManager;
     private NsdManager.RegistrationListener mdnsKeepAliveListener;
     private boolean mdnsKeepAliveRegistered = false;
@@ -222,6 +235,7 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
         acquireWifiLocks();
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         registerAudioRouteCallback();
+        registerWifiNetworkCallback();
         setupMediaSession();
         startMdnsKeepAlive();
 
@@ -263,13 +277,14 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
         sRunning = false;
         sInstance = null;
         handler.removeCallbacksAndMessages(null);
+        unregisterWifiNetworkCallback();
         unregisterAudioRouteCallback();
         abandonAirPlayAudioFocus();
         stopEngineOnly();
         // Restore background Wi-Fi scan appops & power save when user explicitly stops the service
         runSuSync("iw dev wlan0 set power_save on 2>/dev/null || true; "
                 + "for pkg in com.autonavi.amapauto com.aispeech.lyra.daemon; do "
-                + "  appops set \"$pkg\" WIFI_SCAN allow 2>/dev/null || true; "
+                + "  appops set \"$pkg\" COARSE_LOCATION allow 2>/dev/null || true; "
                 + "  appops set \"$pkg\" CHANGE_WIFI_STATE allow 2>/dev/null || true; "
                 + "done");
         stopMdnsKeepAlive();
@@ -295,6 +310,8 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
 
     private void launchEngine() {
         engineLaunching = true;
+        final int myGen = ++engineGen;
+        launchedWifiIpv4 = lastWifiIpv4;
         try {
             rootMissing = false;
             statusMessage = "正在初始化时钟同步 (nqptp)...";
@@ -352,10 +369,14 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
             // Ensure mdnsd is running, suppress off-channel background Wi-Fi scans & power-save
             // (single-radio wlan0 scans take ~2.3s off-channel and starve real-time Wi-Fi audio),
             // and prepare directories / clean stale daemons via root.
+            // IMPORTANT: Only deny CHANGE_WIFI_STATE (blocks WifiManager.startScan()).
+            // Never deny WIFI_SCAN on Android 9: AppOpsManager maps OP_WIFI_SCAN's switch op
+            // to OP_COARSE_LOCATION, which also revokes FINE_LOCATION and hardware GPS!
+            // Explicitly re-allow COARSE_LOCATION to self-heal devices upgraded from earlier builds.
             String prepCmd = "setprop ctl.start mdnsd; "
                     + "iw dev wlan0 set power_save off 2>/dev/null || true; "
                     + "for pkg in com.autonavi.amapauto com.aispeech.lyra.daemon; do "
-                    + "  appops set \"$pkg\" WIFI_SCAN ignore 2>/dev/null || true; "
+                    + "  appops set \"$pkg\" COARSE_LOCATION allow 2>/dev/null || true; "
                     + "  appops set \"$pkg\" CHANGE_WIFI_STATE ignore 2>/dev/null || true; "
                     + "done; "
                     + "chmod 755 " + q(runDir.getAbsolutePath()) + "; "
@@ -372,7 +393,7 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
                 return;
             }
 
-            if (stopping) return;
+            if (stopping || engineGen != myGen) return;
 
             // Launch nqptp as a dedicated managed root process (must stay alive for AirPlay 2 PTP UDP 319/320/9000)
             String nqptpCmd = "TBOX_SHM_DIR=" + q(shmDir.getAbsolutePath())
@@ -391,7 +412,7 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
             nqptpLogThread.start();
 
             try { Thread.sleep(450L); } catch (InterruptedException ignored) {}
-            if (stopping) return;
+            if (stopping || engineGen != myGen) return;
 
             statusMessage = "正在启动 AirPlay 2 服务...";
             notifyUi();
@@ -431,23 +452,29 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
             updateNotification(statusMessage);
             notifyUi();
 
-            // Watchdog: restart engine cleanly if shairport-sync exits unexpectedly
+            // Watchdog: restart engine cleanly if shairport-sync exits unexpectedly.
+            // Guard with engineGen + process identity so intentional restarts (Wi-Fi IP change / ACTION_RESTART)
+            // never cause a stale watchdog to SIGTERM-loop the newly launched generation.
             watchdogThread = new Thread(() -> {
                 try {
                     int exitCode = p.waitFor();
-                    Log.w(TAG, "shairport-sync exited with code=" + exitCode + " stopping=" + stopping);
-                    if (!stopping && sRunning) {
+                    boolean expected = stopping || !sRunning || engineGen != myGen || spsProc != p;
+                    Log.w(TAG, "shairport-sync exited with code=" + exitCode
+                            + " expected=" + expected + " gen=" + myGen + "/" + engineGen);
+                    if (!expected) {
                         handler.postDelayed(() -> {
-                            if (!stopping && sRunning) {
+                            if (!stopping && sRunning && engineGen == myGen) {
                                 ctrlExec.execute(() -> {
-                                    stopEngineOnly();
-                                    launchEngine();
+                                    if (!stopping && sRunning && engineGen == myGen) {
+                                        stopEngineOnly();
+                                        launchEngine();
+                                    }
                                 });
                             }
                         }, 2000L);
                     }
                 } catch (InterruptedException ignored) {}
-            }, "ap2-watchdog");
+            }, "ap2-watchdog-" + myGen);
             watchdogThread.setDaemon(true);
             watchdogThread.start();
 
@@ -461,6 +488,13 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
     }
 
     private void stopEngineOnly() {
+        // Bump generation before killing processes so old watchdog exits quietly
+        engineGen++;
+        Thread wt = watchdogThread;
+        watchdogThread = null;
+        if (wt != null) {
+            wt.interrupt();
+        }
         audioEngine.stop();
         if (metaReader != null) {
             metaReader.stop();
@@ -502,13 +536,15 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
             userPauseHoldUntilMs = SystemClock.elapsedRealtime() + 1500L;
             isPlaying = false;
             abandonAirPlayAudioFocus();
-            audioEngine.flush();
+            // Smooth 12 ms fade-out + discard trailing PCM for 1.2 s so tail packets never reopen AudioTrack
+            audioEngine.softFlush(1200L);
             publishPlaybackState(false);
             updateNotification("已暂停 · " + speakerName);
             notifyUi();
             sendStdinCommand("pause");
         } else if ("play".equals(cmd)) {
             userPauseHoldUntilMs = 0L;
+            audioEngine.clearMute();
             isPlaying = true;
             requestAirPlayAudioFocus();
             publishPlaybackState(true);
@@ -518,9 +554,11 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
             handleRemoteCommand(isPlaying ? "pause" : "play");
         } else if ("next".equals(cmd) || "nextitem".equals(cmd)) {
             userPauseHoldUntilMs = 0L;
+            audioEngine.clearMute();
             sendStdinCommand("next");
         } else if ("prev".equals(cmd) || "previtem".equals(cmd)) {
             userPauseHoldUntilMs = 0L;
+            audioEngine.clearMute();
             sendStdinCommand("prev");
         }
     }
@@ -533,7 +571,7 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
         if (name != null && !name.isEmpty()) clientName = name;
         if (!active) {
             isPlaying = false;
-            audioEngine.flush();
+            audioEngine.softFlush(0L);
             abandonAirPlayAudioFocus();
             statusMessage = "等待连接 · " + speakerName + " (AirPlay 2)";
         } else {
@@ -559,9 +597,11 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
         if (playing && SystemClock.elapsedRealtime() < userPauseHoldUntilMs) {
             return;
         }
-        if (!playing) {
-            // Immediately drop queued PCM so pause / stop / track-switch has <100 ms latency
-            audioEngine.flush();
+        if (playing) {
+            audioEngine.clearMute();
+        } else {
+            // Smooth fade-out so pause / stop / track-switch has no pop and <50 ms latency
+            audioEngine.softFlush(0L);
         }
         if (isPlaying != playing) {
             Log.i(TAG, "Playback state -> " + (playing ? "PLAYING" : "PAUSED") + " title=" + metaTitle);
@@ -597,7 +637,7 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
 
     @Override
     public void onFlush() {
-        audioEngine.flush();
+        audioEngine.softFlush(0L);
     }
 
     @Override
@@ -716,6 +756,81 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
             }
         }
     };
+
+    private final Runnable wifiChangedRestartTask = () -> {
+        if (stopping || !sRunning) return;
+        ctrlExec.execute(() -> {
+            if (stopping || !sRunning) return;
+            String curIp = lastWifiIpv4;
+            if (!curIp.isEmpty() && curIp.equals(launchedWifiIpv4) && spsProc != null) {
+                return;
+            }
+            Log.i(TAG, "Restarting AirPlay 2 engine after Wi-Fi IP change (" + curIp + ")");
+            handler.post(() -> {
+                if (!stopping && sRunning) {
+                    stopMdnsKeepAlive();
+                    startMdnsKeepAlive();
+                }
+            });
+            stopEngineOnly();
+            launchEngine();
+        });
+    };
+
+    private void registerWifiNetworkCallback() {
+        try {
+            connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (connectivityManager == null) return;
+            // Seed current Wi-Fi IP so starting the service on an already-connected network doesn't double-launch
+            Network activeNet = connectivityManager.getActiveNetwork();
+            if (activeNet != null) {
+                NetworkCapabilities nc = connectivityManager.getNetworkCapabilities(activeNet);
+                if (nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    lastWifiIpv4 = extractIpv4(connectivityManager.getLinkProperties(activeNet));
+                }
+            }
+            NetworkRequest req = new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .build();
+            wifiNetworkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onLinkPropertiesChanged(Network network, LinkProperties lp) {
+                    String ip = extractIpv4(lp);
+                    if (ip.isEmpty()) return;
+                    String prev = lastWifiIpv4;
+                    if (!ip.equals(prev)) {
+                        lastWifiIpv4 = ip;
+                        Log.i(TAG, "Wi-Fi IPv4 changed: " + (prev.isEmpty() ? "<none>" : prev) + " -> " + ip);
+                        // Re-bind nqptp/shairport-sync & mDNS cleanly after boot DHCP or subnet switch
+                        handler.removeCallbacks(wifiChangedRestartTask);
+                        handler.postDelayed(wifiChangedRestartTask, 1200L);
+                    }
+                }
+            };
+            connectivityManager.registerNetworkCallback(req, wifiNetworkCallback);
+        } catch (Throwable t) {
+            Log.w(TAG, "registerWifiNetworkCallback failed: " + t.getMessage());
+        }
+    }
+
+    private void unregisterWifiNetworkCallback() {
+        handler.removeCallbacks(wifiChangedRestartTask);
+        if (connectivityManager != null && wifiNetworkCallback != null) {
+            try { connectivityManager.unregisterNetworkCallback(wifiNetworkCallback); } catch (Throwable ignored) {}
+            wifiNetworkCallback = null;
+        }
+    }
+
+    private static String extractIpv4(LinkProperties lp) {
+        if (lp == null) return "";
+        for (LinkAddress la : lp.getLinkAddresses()) {
+            InetAddress addr = la != null ? la.getAddress() : null;
+            if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+                return addr.getHostAddress();
+            }
+        }
+        return "";
+    }
 
     private void registerAudioRouteCallback() {
         if (audioManager == null) return;

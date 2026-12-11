@@ -1,6 +1,6 @@
 # 开发进度跟踪
 
-> 最后更新：2026-12-10 · 分支 `feat/airplay2-standalone`（基于 `main` `105d737`）
+> 最后更新：2026-12-11 · 分支 `main`（基于 `25320bd`）
 >
 > 本文件只记录**当前状态与待办**：每轮改动后更新「当前迭代」「盒子部署状态」「上车验证清单」，完成的事项移入「历史里程碑」。
 > 根因分析与设计细节写在 [docs/CUSTOMIZATIONS.md](docs/CUSTOMIZATIONS.md)，逐轮交接记录在 [docs/HANDOFF.md](docs/HANDOFF.md)，部署方法见 [docs/DEPLOY.md](docs/DEPLOY.md)。
@@ -27,7 +27,7 @@
 | CarLife 模式下「原车」App 回到车机 | 🟡 | MdMain 发 `MSG_CMD_GO_TO_DESKTOP 0x10021`（经 `@tbox_carlife_md` 控制 socket，由 launcher 拦截 `com.ds.backcar`） |
 | 车机电话键（经盒子 USB 通话） | 🟡 | CarLife `PHONE_CALL/END/END_MUTE` → goc `CE/CF/CG`；已部署 |
 | CarLife 模式隐藏 MainAiBox | ✅ | Round 9 改为 `pm hide`：开机不再启动（无「设备未激活」），切模式数据不丢 |
-| AirPlay 2 独立无线音响（`TboxAirPlay`） | 🏠 桌面验证通过，待上车复测 | 独立自启 App `com.tbox.airplay`（图标「AirPlay 音响」），内置静态 `arm64-v8a` `libnqptp.so` + `libshairport_sync.so`（AirPlay 2 / PTP 校时 / 48 kHz `S16_LE` / SoXR / 原生 AP2 远控；已修上游 `rtsp.c` 二阶段 `SETUP` 状态回退与 `ssnc/elap` 进度元数据推送）。`PcmAudioEngine` 低时延零欠载（0.2 s 后端缓冲、150 ms 预缓冲、按需创建 `AudioTrack` + `AudioDeviceCallback` 路由切换自愈、±6/+24/-18 Hz 时钟伺服）；启动时自动关闭单射频 `wlan0` `power_save` 并屏蔽高德/思必驰后台离信道 `WIFI_SCAN`（实测 5+ 分钟 `AudioFlinger` 0 欠载）；桌面音乐卡片显示 `AirPlay`、封面/歌名/精准进度条/反控，点封面或歌名直接暂停/恢复；内置音量控制开关（默认固定满音量，兼容跟随手机并记忆音量）；`TboxUsbSwitch` 与 `tbox_vd_input.sh` 优先托管新版，旧版 AirPlay 1（已修 ALAC `history` 爆音与焦点仲裁）仅作无新版时回退 |
+| AirPlay 2 独立无线音响（`TboxAirPlay`） | 🟡 已部署待车测 | 独立自启 App `com.tbox.airplay`（图标「AirPlay 音响」），内置静态 `arm64-v8a` `libnqptp.so` + `libshairport_sync.so`（AirPlay 2 / PTP 校时 / 48 kHz `S16_LE` / SoXR / 原生 AP2 远控；已修上游 `rtsp.c` 二阶段 `SETUP` 状态回退与 `ssnc/elap` 进度元数据推送）。`PcmAudioEngine` 低时延零欠载（0.2 s 后端缓冲、150 ms 预缓冲、15 ms 淡入 + 12 ms 淡出/静音尾去爆音、按需创建 `AudioTrack` + `AudioDeviceCallback` 路由切换自愈、±6/+24/-18 Hz 时钟伺服）；Wi-Fi IPv4 变更自动重建 `nqptp`/`shairport-sync`/`mdnsd`（带 `engineGen` 代次保护，已修 12-11 车测 watchdog `code=143` 无限重启循环）；启动时关闭 `wlan0 power_save` 并仅用 `CHANGE_WIFI_STATE ignore` 抑制高德/思必驰后台离信道扫描（已修误用 `WIFI_SCAN ignore` 在 Android 9 上连带吊销 `COARSE_LOCATION`/GPS 的问题，且自动执行 `COARSE_LOCATION allow` 自愈）；桌面音乐卡片显示 `AirPlay`、封面/歌名/精准进度条/反控，点封面或歌名直接暂停/恢复；内置音量控制开关（默认固定满音量，兼容跟随手机并记忆音量）；`TboxUsbSwitch` 与 `tbox_vd_input.sh` 优先托管新版，旧版 AirPlay 1 仅作无新版时回退 |
 | 桌面试听工具（`AudioTap`） | ✅ | `org.carlife.hulab.AudioTap`（1.28 s 异步队列防 Wi-Fi ADB 反压）+ `scripts/listen_tbox.sh` / `listen_tbox.bat`，可在电脑实时监听盒子 CarLife 媒体音轨 |
 | 开源发布准备 | 🔧 | 历史已清理（第 5 节）；待推送公开仓库 |
 

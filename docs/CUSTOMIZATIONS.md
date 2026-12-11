@@ -135,7 +135,10 @@
   - `libnqptp.so` 作为独立常驻受控 Root 进程启动（绑定 IEEE 1588 PTPv2 特权端口 UDP 319/320 与控制口 9000），避免短命 `su -c "nohup ... &"` 退出时被回收导致 `shairport-sync` 回退至 AirPlay 1。
 - **单射频 Wi-Fi 周期性卡顿根因与治理**：
   - 实测日志 1:1 证实：每隔 12–30 秒的音频断流均发生在 `com.autonavi.amapauto` 与 `com.aispeech.lyra.daemon` 调用 `WifiManager.startScan()` 之后约 1.4–1.8 秒——盒子单射频 1×1 `wlan0` 全频段离信道扫描耗时约 2.3 秒，叠加默认 `wlan0 power_save on` 导致实时 Wi-Fi 音频流与桌面试听流同步饥饿。
-  - `AirPlay2Service` 启动引擎时通过 `iw dev wlan0 set power_save off` 与 `appops set <pkg> WIFI_SCAN/CHANGE_WIFI_STATE ignore` 抑制上述两项后台 Wi-Fi 扫描（不影响硬件 GPS 定位、联网与系统设置手动搜 Wi-Fi，显式停服时自动恢复）；实测屏蔽后连续播放 5+ 分钟 `AudioFlinger` 欠载数保持 `0`。
-- **低时延动态 `AudioTrack` 引擎（`PcmAudioEngine`）**：
-  - `sps.conf` 设置 `audio_backend_buffer_desired_length_in_seconds = 0.2`（替代 `stdout` 后端 1.0 s 默认值）、`pend`/`pfls` 即时 `flush()`、150 ms 预缓冲与 ±6/+24/-18 Hz 时钟漂移伺服；
+  - `AirPlay2Service` 启动引擎时通过 `iw dev wlan0 set power_save off` 与 `appops set <pkg> CHANGE_WIFI_STATE ignore` 抑制上述两项后台 Wi-Fi 扫描（显式停服时自动恢复）；**注意不可屏蔽 `WIFI_SCAN`**：Android 9 `AppOpsManager` 将 `OP_WIFI_SCAN` 的 switch op 映射到 `OP_COARSE_LOCATION`，设置 `WIFI_SCAN ignore` 会连带吊销 `COARSE_LOCATION` / `FINE_LOCATION` / `GPS`，导致高德与 GNSS 硬件定位全部被拒（`mStarted=false`、位置卡死）。仅屏蔽 `CHANGE_WIFI_STATE` 即可 100% 拦下 `WifiManager.startScan()`（`numExternalAppOneshotScanRequests=0`，连续播放 5+ 分钟 `AudioFlinger` 欠载数保持 `0`），同时完全保留硬件 GNSS 与高德定位；启动时亦会主动补执行 `COARSE_LOCATION allow` 为旧版本升级设备自愈。
+- **Wi-Fi 切网自愈与 Watchdog 代次防死循环（2026-12-11）**：
+  - `AirPlay2Service` 监听 `ConnectivityManager.NetworkCallback`（`TRANSPORT_WIFI`），在开机拿 IP 或切换热点/子网导致 IPv4 变化时平滑重建 `mdnsd` 保活与 `nqptp`/`shairport-sync`；
+  - `watchdogThread` 与 `stopEngineOnly()`/`launchEngine()` 通过递增代次 `engineGen` 与进程对象身份校验同步，避免主动重启发送 `SIGTERM`（`code=143`）时旧 watchdog 误判异常退出并在 2 s 后杀掉新实例引发无限重启循环。
+- **低时延动态 `AudioTrack` 引擎与暂停/恢复去爆音（`PcmAudioEngine`）**：
+  - `sps.conf` 设置 `audio_backend_buffer_desired_length_in_seconds = 0.2`（替代 `stdout` 后端 1.0 s 默认值）、`pend`/`pfls` 即时 `softFlush()`（12 ms 线性淡出 + 25 ms 静音尾 + 远控暂停 1.2 s 尾包丢弃）、15 ms 起播淡入、150 ms 预缓冲与 ±6/+24/-18 Hz 时钟漂移伺服，消除暂停/恢复爆音；
   - `AudioTrack` 改为起播按需创建/空闲释放，并配合 `AudioDeviceCallback` 在 `r_submix`（CarLife USB 或桌面试听 `AudioTap`）建连/重建时自动无缝重开音轨，避免粘在空输出线程导致无声。

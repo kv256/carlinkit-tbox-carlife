@@ -5,6 +5,7 @@ import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.os.Process;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.io.InputStream;
@@ -37,8 +38,12 @@ public final class PcmAudioEngine {
     private static final int SERVO_HIGH_BYTES = (BYTES_PER_SEC * 140 / 1000) & ~3;
     // If AirPlay 2 initial burst exceeds 300 ms, gently catch up at +24 Hz (+0.05%, imperceptible)
     private static final int SERVO_CATCHUP_BYTES = (BYTES_PER_SEC * 300 / 1000) & ~3;
-    // Wait 600 ms before treating input silence as a stream pause (explicit pause/flush already calls flush())
+    // Wait 600 ms before treating input silence as a stream pause (explicit pause/flush already calls softFlush())
     private static final long IDLE_PAUSE_MS = 600L;
+    // De-click ramps: 15 ms fade-in (720 frames) & 12 ms fade-out (576 frames) + 25 ms zero tail
+    private static final int FADE_IN_FRAMES = 720;
+    private static final int FADE_OUT_FRAMES = 576;
+    private static final int SILENCE_TAIL_FRAMES = 1200;
 
     public interface AudioActivityListener {
         void onAudioActiveChanged(boolean active);
@@ -54,6 +59,8 @@ public final class PcmAudioEngine {
 
     private volatile boolean running = false;
     private volatile boolean reopenRequested = false;
+    private volatile boolean softStopRequested = false;
+    private volatile long muteInputUntilMs = 0L;
     private int trackBufBytes = 24576;
     private AudioTrack audioTrack;
     private Thread readerThread;
@@ -65,6 +72,8 @@ public final class PcmAudioEngine {
         this.activityListener = listener;
         this.running = true;
         this.reopenRequested = false;
+        this.softStopRequested = false;
+        this.muteInputUntilMs = 0L;
         synchronized (lock) {
             readPos = 0;
             writePos = 0;
@@ -120,20 +129,38 @@ public final class PcmAudioEngine {
         }
     }
 
-    public void flush() {
+    /**
+     * Smoothly ramps audio to zero (12 ms fade-out + 25 ms silence tail) before releasing AudioTrack,
+     * avoiding mid-waveform pause/stop clicks, and optionally discards trailing PCM for muteHoldMs.
+     */
+    public void softFlush(long muteHoldMs) {
+        if (muteHoldMs > 0L) {
+            muteInputUntilMs = SystemClock.elapsedRealtime() + muteHoldMs;
+        }
         synchronized (lock) {
             readPos = 0;
             writePos = 0;
             buffered = 0;
             lastRxMs = 0L;
-            playingState = false;
+            if (playingState) {
+                softStopRequested = true;
+            }
             lock.notifyAll();
         }
-        releaseTrack();
+    }
+
+    public void clearMute() {
+        muteInputUntilMs = 0L;
+    }
+
+    public void flush() {
+        softFlush(0L);
     }
 
     public void stop() {
         running = false;
+        muteInputUntilMs = 0L;
+        softStopRequested = false;
         synchronized (lock) {
             playingState = false;
             lock.notifyAll();
@@ -169,6 +196,13 @@ public final class PcmAudioEngine {
     }
 
     private void pushRing(byte[] src, int len) {
+        long muteUntil = muteInputUntilMs;
+        if (muteUntil > 0L) {
+            if (SystemClock.elapsedRealtime() < muteUntil) {
+                return;
+            }
+            muteInputUntilMs = 0L;
+        }
         int off = 0;
         while (running && off < len) {
             synchronized (lock) {
@@ -200,21 +234,57 @@ public final class PcmAudioEngine {
         }
     }
 
+    private static void writeFadeOutAndRelease(AudioTrack at, short lastL, short lastR) {
+        if (at == null) return;
+        try {
+            byte[] tail = new byte[(FADE_OUT_FRAMES + SILENCE_TAIL_FRAMES) * BYTES_PER_FRAME];
+            for (int f = 0; f < FADE_OUT_FRAMES; f++) {
+                float g = 1.0f - ((float) (f + 1) / (float) FADE_OUT_FRAMES);
+                short sl = (short) Math.round(lastL * g);
+                short sr = (short) Math.round(lastR * g);
+                int idx = f * 4;
+                tail[idx] = (byte) (sl & 0xff);
+                tail[idx + 1] = (byte) ((sl >>> 8) & 0xff);
+                tail[idx + 2] = (byte) (sr & 0xff);
+                tail[idx + 3] = (byte) ((sr >>> 8) & 0xff);
+            }
+            // Remaining SILENCE_TAIL_FRAMES bytes are already 0
+            at.write(tail, 0, tail.length);
+            try { at.setVolume(0.0f); } catch (Throwable ignored) {}
+            try { Thread.sleep(20L); } catch (InterruptedException ignored) {}
+        } catch (Throwable ignored) {}
+    }
+
     private void writeLoop() {
         try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO); } catch (Throwable ignored) {}
         byte[] out = new byte[3840]; // 20 ms at 48 kHz stereo S16_LE
         int currentRate = SAMPLE_RATE;
         long lastServoLogMs = 0L;
         long lastActiveNotifyMs = 0L;
+        int fadeInFrame = FADE_IN_FRAMES;
+        short lastL = 0;
+        short lastR = 0;
 
         while (running) {
             int toWrite = 0;
             int snapBuffered = 0;
             boolean needStart = false;
+            boolean doSoftStop = false;
+            boolean idleStopped = false;
             synchronized (lock) {
-                if (!playingState) {
-                    while (running && !playingState && buffered < PREBUFFER_BYTES) {
-                        // Also start if producer paused after a smaller burst (<100ms)
+                if (softStopRequested) {
+                    softStopRequested = false;
+                    readPos = 0;
+                    writePos = 0;
+                    buffered = 0;
+                    lastRxMs = 0L;
+                    if (playingState) {
+                        playingState = false;
+                        doSoftStop = true;
+                    }
+                } else if (!playingState) {
+                    while (running && !playingState && !softStopRequested && buffered < PREBUFFER_BYTES) {
+                        // Also start if producer paused after a smaller burst (<150ms)
                         if (buffered >= 3840 && lastRxMs > 0L
                                 && System.currentTimeMillis() - lastRxMs >= 80L) {
                             break;
@@ -222,39 +292,61 @@ public final class PcmAudioEngine {
                         try { lock.wait(30); } catch (InterruptedException ignored) {}
                     }
                     if (!running) break;
+                    if (softStopRequested) continue;
                     needStart = true;
                 } else {
-                    while (running && playingState && buffered < 1920) {
+                    while (running && playingState && !softStopRequested && buffered < 1920) {
                         long now = System.currentTimeMillis();
                         if (lastRxMs > 0L && now - lastRxMs >= IDLE_PAUSE_MS) {
-                            // Stream paused/stopped: cleanly release AudioTrack so next play picks up fresh audio routing
                             playingState = false;
-                            currentRate = SAMPLE_RATE;
-                            releaseTrack();
-                            if (activityListener != null) activityListener.onAudioActiveChanged(false);
-                            Log.i(TAG, "AudioTrack paused (stream idle)");
+                            doSoftStop = true;
+                            idleStopped = true;
                             break;
                         }
                         try { lock.wait(20); } catch (InterruptedException ignored) {}
                     }
-                    if (!running || !playingState) continue;
+                    if (!running) break;
+                    if (softStopRequested) {
+                        softStopRequested = false;
+                        readPos = 0;
+                        writePos = 0;
+                        buffered = 0;
+                        lastRxMs = 0L;
+                        playingState = false;
+                        doSoftStop = true;
+                    }
                 }
 
-                toWrite = Math.min(out.length, buffered) & ~3;
-                if (toWrite > 0) {
-                    int first = Math.min(toWrite, RING_CAP - readPos);
-                    System.arraycopy(ring, readPos, out, 0, first);
-                    int rem = toWrite - first;
-                    if (rem > 0) {
-                        System.arraycopy(ring, 0, out, first, rem);
-                    }
-                    readPos = (readPos + toWrite) & RING_MASK;
-                    buffered -= toWrite;
-                    snapBuffered = buffered;
-                    if (needStart) {
-                        playingState = true;
+                if (!doSoftStop) {
+                    toWrite = Math.min(out.length, buffered) & ~3;
+                    if (toWrite > 0) {
+                        int first = Math.min(toWrite, RING_CAP - readPos);
+                        System.arraycopy(ring, readPos, out, 0, first);
+                        int rem = toWrite - first;
+                        if (rem > 0) {
+                            System.arraycopy(ring, 0, out, first, rem);
+                        }
+                        readPos = (readPos + toWrite) & RING_MASK;
+                        buffered -= toWrite;
+                        snapBuffered = buffered;
+                        if (needStart) {
+                            playingState = true;
+                        }
                     }
                 }
+            }
+
+            if (doSoftStop) {
+                currentRate = SAMPLE_RATE;
+                writeFadeOutAndRelease(audioTrack, lastL, lastR);
+                lastL = 0;
+                lastR = 0;
+                releaseTrack();
+                if (idleStopped) {
+                    if (activityListener != null) activityListener.onAudioActiveChanged(false);
+                    Log.i(TAG, "AudioTrack paused (stream idle)");
+                }
+                continue;
             }
 
             if (!running || toWrite <= 0) continue;
@@ -262,6 +354,9 @@ public final class PcmAudioEngine {
             try {
                 if (reopenRequested) {
                     reopenRequested = false;
+                    writeFadeOutAndRelease(audioTrack, lastL, lastR);
+                    lastL = 0;
+                    lastR = 0;
                     releaseTrack();
                     needStart = true;
                     Log.i(TAG, "AudioTrack reopened for audio route change");
@@ -275,9 +370,32 @@ public final class PcmAudioEngine {
                 if (needStart) {
                     at.setPlaybackRate(SAMPLE_RATE);
                     currentRate = SAMPLE_RATE;
+                    try { at.setVolume(1.0f); } catch (Throwable ignored) {}
                     at.play();
+                    fadeInFrame = 0;
                     if (activityListener != null) activityListener.onAudioActiveChanged(true);
                     Log.i(TAG, "AudioTrack playing (prebuffered=" + (snapBuffered + toWrite) + "B)");
+                }
+
+                // Apply 15 ms linear fade-in on start/resume to eliminate turn-on click/pop
+                if (fadeInFrame < FADE_IN_FRAMES) {
+                    int frames = toWrite / BYTES_PER_FRAME;
+                    for (int f = 0; f < frames && fadeInFrame < FADE_IN_FRAMES; f++, fadeInFrame++) {
+                        float g = (float) fadeInFrame / (float) FADE_IN_FRAMES;
+                        int idx = f * 4;
+                        short sl = (short) ((out[idx] & 0xff) | (out[idx + 1] << 8));
+                        short sr = (short) ((out[idx + 2] & 0xff) | (out[idx + 3] << 8));
+                        sl = (short) Math.round(sl * g);
+                        sr = (short) Math.round(sr * g);
+                        out[idx] = (byte) (sl & 0xff);
+                        out[idx + 1] = (byte) ((sl >>> 8) & 0xff);
+                        out[idx + 2] = (byte) (sr & 0xff);
+                        out[idx + 3] = (byte) ((sr >>> 8) & 0xff);
+                    }
+                }
+                if (toWrite >= 4) {
+                    lastL = (short) ((out[toWrite - 4] & 0xff) | (out[toWrite - 3] << 8));
+                    lastR = (short) ((out[toWrite - 2] & 0xff) | (out[toWrite - 1] << 8));
                 }
 
                 // Gentle playback rate servo to keep ring buffer low-latency (90..180 ms) and absorb clock drift
