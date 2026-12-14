@@ -1,6 +1,6 @@
 # 开发进度跟踪
 
-> 最后更新：2026-12-11 · 分支 `main`（基于 `25320bd`）
+> 最后更新：2026-12-14 · 分支 `main`（基于 `c74b765`）
 >
 > 本文件只记录**当前状态与待办**：每轮改动后更新「当前迭代」「盒子部署状态」「上车验证清单」，完成的事项移入「历史里程碑」。
 > 根因分析与设计细节写在 [docs/CUSTOMIZATIONS.md](docs/CUSTOMIZATIONS.md)，逐轮交接记录在 [docs/HANDOFF.md](docs/HANDOFF.md)，部署方法见 [docs/DEPLOY.md](docs/DEPLOY.md)。
@@ -27,7 +27,7 @@
 | CarLife 模式下「原车」App 回到车机 | 🟡 | MdMain 发 `MSG_CMD_GO_TO_DESKTOP 0x10021`（经 `@tbox_carlife_md` 控制 socket，由 launcher 拦截 `com.ds.backcar`） |
 | 车机电话键（经盒子 USB 通话） | 🟡 | CarLife `PHONE_CALL/END/END_MUTE` → goc `CE/CF/CG`；已部署 |
 | CarLife 模式隐藏 MainAiBox | ✅ | Round 9 改为 `pm hide`：开机不再启动（无「设备未激活」），切模式数据不丢 |
-| AirPlay 2 独立无线音响（`TboxAirPlay`） | 🟡 已部署待车测 | 独立自启 App `com.tbox.airplay`（图标「AirPlay 音响」），内置静态 `arm64-v8a` `libnqptp.so` + `libshairport_sync.so`（AirPlay 2 / PTP 校时 / 48 kHz `S16_LE` / SoXR / 原生 AP2 远控；已修上游 `rtsp.c` 二阶段 `SETUP` 状态回退与 `ssnc/elap` 进度元数据推送）。`PcmAudioEngine` 低时延零欠载（0.2 s 后端缓冲、150 ms 预缓冲、15 ms 淡入 + 12 ms 淡出/静音尾去爆音、按需创建 `AudioTrack` + `AudioDeviceCallback` 路由切换自愈、±6/+24/-18 Hz 时钟伺服）；Wi-Fi IPv4 变更自动重建 `nqptp`/`shairport-sync`/`mdnsd`（带 `engineGen` 代次保护，已修 12-11 车测 watchdog `code=143` 无限重启循环）；启动时关闭 `wlan0 power_save` 并仅用 `CHANGE_WIFI_STATE ignore` 抑制高德/思必驰后台离信道扫描（已修误用 `WIFI_SCAN ignore` 在 Android 9 上连带吊销 `COARSE_LOCATION`/GPS 的问题，且自动执行 `COARSE_LOCATION allow` 自愈）；桌面音乐卡片显示 `AirPlay`、封面/歌名/精准进度条/反控，点封面或歌名直接暂停/恢复；内置音量控制开关（默认固定满音量，兼容跟随手机并记忆音量）；`TboxUsbSwitch` 与 `tbox_vd_input.sh` 优先托管新版，旧版 AirPlay 1 仅作无新版时回退 |
+| AirPlay 2 独立无线音响（`TboxAirPlay`） | 🏠 热点与局域网均通过，待车测 | 独立自启 App `com.tbox.airplay`（图标「AirPlay 音响」），内置静态 `arm64-v8a` `libshairport_sync.so`（**纯 AirPlay 2 NTP 模式** `TBOX_AP2_NTP=1`，默认免 `nqptp`/PTP，彻底解决 iPhone 个人热点下 PTP 6 ms 断连问题；支持 Buffered `type 103` 与 Realtime `type 96` via `DataStream-Salt<scid>` HKDF-SHA512 密钥派生；48 kHz `S16_LE` / SoXR / 原生 AP2 远控；已修上游 `rtsp.c` 二阶段 `SETUP` 状态回退与 `ssnc/elap` 进度元数据推送）。`PcmAudioEngine` 低时延零欠载（0.2 s 后端缓冲、150 ms 预缓冲、15 ms 淡入 + 12 ms 淡出/静音尾去爆音、按需创建 `AudioTrack` + `AudioDeviceCallback` 路由切换自愈、±6/+24/-18 Hz 时钟伺服）；Wi-Fi IPv4 变更防抖 2.5 s 等待热点 IPv6 RA 就绪后自动重建引擎与 `mdnsd`（带 `engineGen` 代次保护与多网络 `seedWifiIpv4()`）；启动时关闭 `wlan0 power_save` 并仅用 `CHANGE_WIFI_STATE ignore` 抑制高德/思必驰后台扫描；桌面音乐卡片显示 `AirPlay`、封面/歌名/精准进度条/反控，点封面或歌名直接暂停/恢复；默认固定满音量（iPhone 音量条不可调）。iPhone 个人热点实测 Bilibili / YouTube / YouTube Music 连续切换播放均正常 |
 | 桌面试听工具（`AudioTap`） | ✅ | `org.carlife.hulab.AudioTap`（1.28 s 异步队列防 Wi-Fi ADB 反压）+ `scripts/listen_tbox.sh` / `listen_tbox.bat`，可在电脑实时监听盒子 CarLife 媒体音轨 |
 | 开源发布准备 | 🔧 | 历史已清理（第 5 节）；待推送公开仓库 |
 
@@ -96,9 +96,9 @@ Codex 复审（`codex review --uncommitted`）：无问题。
 | `/data/adb/modules/tbox_carlife/system.prop` | `ee8b11f6f921ac94498e29471ca8adcfc22f9a8731d3868a4677101a49dd4d62` |
 | `/data/adb/modules/tbox_carlife/system/bin/sdsdk816` | `49e56be4defc9b9f234b998494787e8acab37aa0a1187392532fcb941a39c0ee` |
 | `/data/adb/post-fs-data.d/tbox_rro_guard.sh` | `fe9d3d8ce0336f712a66bddc6e8cdc48b79d58c72e0093f63432d6c9b9f24556` |
-| `/data/adb/service.d/tbox_vd_input.sh` | `b1c6d6f4a9054bead75f493944b7c496d355f74ed2113452097a5fd09b90d057` |
+| `/data/adb/service.d/tbox_vd_input.sh` | `d01c08e3f26f70c74ba1affa8ace42a1399cae4a1b55fce67f6967c1732817df` |
 | `…/priv-app/TboxCarLauncher/TboxCarLauncher.apk` | `42b95ee6f7bdc9757bf91dc02f47aa3280844f40ad22bfcb271248fa00984e61` |
-| `TboxAirPlay.apk` (v2.0, 独立 AirPlay 2 音响) | `ff252357f1a8eec1ff9ed606c19d4d8aa356b60dbbec008b9903fe3f322aff0a` |
+| `TboxAirPlay.apk` (v2.0, 独立免 Root AirPlay 2 NTP 音响，2026-12-14 更新) | `9f0c604f79d2a90cc1d2be72a273b6c2c91a1ded724c94fa0469a7cda3a9e85a` |
 | `TboxUsbSwitch.apk` (v1.8) | `2ef44e1ff78eb12cf114a3aa92307155966a35e4cb866d038dd1d12611c86bf6` |
 
 此前 **2026-11-30 23:18** 部署备份于 `/data/adb/carlife/pre-btstream.bak/`。

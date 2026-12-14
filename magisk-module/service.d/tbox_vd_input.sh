@@ -155,9 +155,17 @@
   ) &
 
   # Auto-start AirPlay Wi-Fi speaker foreground service when persist.tbox.carlife.airplay=1.
-  # Prefer standalone TboxAirPlay (AirPlay 2); fall back to legacy TboxUsbSwitch AirPlay 1.
+  # Prefer standalone TboxAirPlay (AirPlay 2 NTP, root-free); fall back to legacy TboxUsbSwitch AirPlay 1.
   ap="$(getprop persist.tbox.carlife.airplay 2>/dev/null)"
   if [ "$ap" = "1" ] || [ "$ap" = "true" ]; then
+    # Suppress single-radio wlan0 power-save & background off-channel Wi-Fi scans from nav/voice
+    # daemons here (at boot as root) so TboxAirPlay itself needs zero root privileges.
+    # Never deny WIFI_SCAN on Android 9 (switch-op maps to COARSE_LOCATION/GPS).
+    iw dev wlan0 set power_save off >/dev/null 2>&1 || true
+    for pkg in com.autonavi.amapauto com.aispeech.lyra.daemon; do
+      appops set "$pkg" COARSE_LOCATION allow >/dev/null 2>&1 || true
+      appops set "$pkg" CHANGE_WIFI_STATE ignore >/dev/null 2>&1 || true
+    done
     if pm path com.tbox.airplay >/dev/null 2>&1; then
       am start-foreground-service -n com.tbox.airplay/.AirPlay2Service -a com.tbox.airplay.START >/dev/null 2>&1 || true
       slog "AIRPLAY2_START persist.tbox.carlife.airplay=$ap"

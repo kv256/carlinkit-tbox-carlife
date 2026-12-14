@@ -221,7 +221,6 @@ public final class MainActivity extends Activity implements AirPlay2Service.UiSt
                 new View.OnClickListener[]{
                         v -> {
                             AirPlay2Service.stopService(this);
-                            syncAirPlayProp(false);
                             refreshStaticControls();
                         },
                         v -> {
@@ -230,7 +229,6 @@ public final class MainActivity extends Activity implements AirPlay2Service.UiSt
                             } else {
                                 AirPlay2Service.startService(this);
                             }
-                            syncAirPlayProp(true);
                             refreshStaticControls();
                         }
                 }, svcBtns));
@@ -301,7 +299,7 @@ public final class MainActivity extends Activity implements AirPlay2Service.UiSt
         right.addView(rSpacer);
 
         TextView footer = new TextView(this);
-        footer.setText("引擎：shairport-sync AirPlay 2 + nqptp · 桌面音乐卡片自动同步");
+        footer.setText("引擎：shairport-sync AirPlay 2 (NTP · 免 Root) · 桌面音乐卡片自动同步");
         footer.setTextColor(Color.parseColor("#64748B"));
         footer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         right.addView(footer);
@@ -419,7 +417,6 @@ public final class MainActivity extends Activity implements AirPlay2Service.UiSt
     private void setAutoStart(boolean enabled) {
         SharedPreferences sp = getSharedPreferences(AirPlay2Service.PREFS, MODE_PRIVATE);
         sp.edit().putBoolean(AirPlay2Service.KEY_AUTOSTART, enabled).apply();
-        syncAirPlayProp(enabled);
         refreshStaticControls();
         Toast.makeText(this, enabled ? "已开启开机自启" : "已关闭开机自启", Toast.LENGTH_SHORT).show();
     }
@@ -433,16 +430,6 @@ public final class MainActivity extends Activity implements AirPlay2Service.UiSt
             AirPlay2Service.restartService(this);
         }
         Toast.makeText(this, fixed ? "已切换为固定满音量（车机旋钮控制）" : "已切换为跟随手机音量", Toast.LENGTH_SHORT).show();
-    }
-
-    private void syncAirPlayProp(boolean enabled) {
-        new Thread(() -> {
-            try {
-                Process p = new ProcessBuilder("su", "-c",
-                        "setprop persist.tbox.carlife.airplay " + (enabled ? "1" : "0")).start();
-                p.waitFor();
-            } catch (Throwable ignored) {}
-        }).start();
     }
 
     private void showRenameDialog() {

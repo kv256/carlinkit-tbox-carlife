@@ -141,6 +141,7 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
 
     private volatile boolean stopping = false;
     private volatile boolean rootMissing = false;
+    private volatile boolean usedRootForEngine = false;
     private volatile boolean engineLaunching = false;
     private volatile String speakerName = DEFAULT_SPEAKER_NAME;
     private volatile boolean clientConnected = false;
@@ -280,13 +281,16 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
         unregisterWifiNetworkCallback();
         unregisterAudioRouteCallback();
         abandonAirPlayAudioFocus();
+        boolean hadRoot = usedRootForEngine;
         stopEngineOnly();
-        // Restore background Wi-Fi scan appops & power save when user explicitly stops the service
-        runSuSync("iw dev wlan0 set power_save on 2>/dev/null || true; "
-                + "for pkg in com.autonavi.amapauto com.aispeech.lyra.daemon; do "
-                + "  appops set \"$pkg\" COARSE_LOCATION allow 2>/dev/null || true; "
-                + "  appops set \"$pkg\" CHANGE_WIFI_STATE allow 2>/dev/null || true; "
-                + "done");
+        if (hadRoot) {
+            // Restore background Wi-Fi scan appops & power save only if this process applied them via root
+            runSuSync("iw dev wlan0 set power_save on 2>/dev/null || true; "
+                    + "for pkg in com.autonavi.amapauto com.aispeech.lyra.daemon; do "
+                    + "  appops set \"$pkg\" COARSE_LOCATION allow 2>/dev/null || true; "
+                    + "  appops set \"$pkg\" CHANGE_WIFI_STATE allow 2>/dev/null || true; "
+                    + "done");
+        }
         stopMdnsKeepAlive();
         if (mediaSession != null) {
             try {
@@ -311,10 +315,17 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
     private void launchEngine() {
         engineLaunching = true;
         final int myGen = ++engineGen;
+        if (lastWifiIpv4.isEmpty()) {
+            seedWifiIpv4();
+        }
         launchedWifiIpv4 = lastWifiIpv4;
+        boolean ap2Ntp = shouldUseAp2Ntp(launchedWifiIpv4);
+        String vFlag = getVerboseFlag();
         try {
             rootMissing = false;
-            statusMessage = "正在初始化时钟同步 (nqptp)...";
+            statusMessage = ap2Ntp
+                    ? "正在启动 AirPlay 2 服务..."
+                    : "正在初始化时钟同步 (nqptp)...";
             notifyUi();
 
             String nativeDir = getApplicationInfo().nativeLibraryDir;
@@ -350,7 +361,9 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
                     + "  interpolation = \"soxr\";\n"
                     + volConf
                     + "  audio_backend_buffer_desired_length_in_seconds = 0.2;\n"
-                    + "  airplay_device_id_offset = 1;\n"
+                    // Use distinct deviceIDs for AP2-NTP (default, offset 1) vs legacy AP2-PTP (offset 2)
+                    // so iOS does not cache capabilities/volume UI across mode overrides.
+                    + "  airplay_device_id_offset = " + (ap2Ntp ? 1 : 2) + ";\n"
                     + "};\n"
                     + "stdout = {\n"
                     + "  output_rate = 48000;\n"
@@ -366,66 +379,86 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
                 fos.write(conf.getBytes(StandardCharsets.UTF_8));
             }
 
-            // Ensure mdnsd is running, suppress off-channel background Wi-Fi scans & power-save
-            // (single-radio wlan0 scans take ~2.3s off-channel and starve real-time Wi-Fi audio),
-            // and prepare directories / clean stale daemons via root.
-            // IMPORTANT: Only deny CHANGE_WIFI_STATE (blocks WifiManager.startScan()).
-            // Never deny WIFI_SCAN on Android 9: AppOpsManager maps OP_WIFI_SCAN's switch op
-            // to OP_COARSE_LOCATION, which also revokes FINE_LOCATION and hardware GPS!
-            // Explicitly re-allow COARSE_LOCATION to self-heal devices upgraded from earlier builds.
-            String prepCmd = "setprop ctl.start mdnsd; "
-                    + "iw dev wlan0 set power_save off 2>/dev/null || true; "
-                    + "for pkg in com.autonavi.amapauto com.aispeech.lyra.daemon; do "
-                    + "  appops set \"$pkg\" COARSE_LOCATION allow 2>/dev/null || true; "
-                    + "  appops set \"$pkg\" CHANGE_WIFI_STATE ignore 2>/dev/null || true; "
-                    + "done; "
-                    + "chmod 755 " + q(runDir.getAbsolutePath()) + "; "
-                    + "chmod 777 " + q(shmDir.getAbsolutePath()) + " " + q(artDir.getAbsolutePath()) + "; "
-                    + "killall libshairport_sync.so libnqptp.so 2>/dev/null || true; "
-                    + "rm -f " + q(shmDir.getAbsolutePath()) + "/*";
-            int rc = runSuSync(prepCmd);
-            if (rc != 0) {
-                rootMissing = true;
-                statusMessage = "未获取 Root 权限（请在 Magisk 超级用户中允许「AirPlay 音响」）";
-                Log.w(TAG, "Root prep failed rc=" + rc);
-                updateNotification("等待 Magisk Root 授权");
-                notifyUi();
-                return;
+            if (!ap2Ntp) {
+                // Legacy AirPlay 2 PTP mode (explicit persist.tbox.airplay.ntp=0 override):
+                // requires root for nqptp (UDP 319/320) and shared memory setup.
+                String prepCmd = "setprop ctl.start mdnsd; "
+                        + "iw dev wlan0 set power_save off 2>/dev/null || true; "
+                        + "for pkg in com.autonavi.amapauto com.aispeech.lyra.daemon; do "
+                        + "  appops set \"$pkg\" COARSE_LOCATION allow 2>/dev/null || true; "
+                        + "  appops set \"$pkg\" CHANGE_WIFI_STATE ignore 2>/dev/null || true; "
+                        + "done; "
+                        + "chmod 755 " + q(runDir.getAbsolutePath()) + "; "
+                        + "chmod 777 " + q(shmDir.getAbsolutePath()) + " " + q(artDir.getAbsolutePath()) + "; "
+                        + "killall libshairport_sync.so libnqptp.so 2>/dev/null || true; "
+                        + "rm -f " + q(shmDir.getAbsolutePath()) + "/*";
+                int rc = runSuSync(prepCmd);
+                if (rc != 0) {
+                    rootMissing = true;
+                    statusMessage = "未获取 Root 权限（PTP 模式需要 Root；默认 NTP 模式免 Root）";
+                    Log.w(TAG, "Root prep failed rc=" + rc);
+                    updateNotification("等待 Magisk Root 授权");
+                    notifyUi();
+                    return;
+                }
+                usedRootForEngine = true;
+
+                if (stopping || engineGen != myGen) return;
+
+                // Launch nqptp as a dedicated managed root process (UDP 319/320/9000)
+                String nqptpCmd = "TBOX_SHM_DIR=" + q(shmDir.getAbsolutePath())
+                        + " exec " + q(nqptpBin.getAbsolutePath()) + " -v";
+                Process np = new ProcessBuilder("su", "-c", nqptpCmd).redirectErrorStream(true).start();
+                nqptpProc = np;
+                nqptpLogThread = new Thread(() -> {
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(np.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null) {
+                            Log.i(TAG, "[nqptp] " + line);
+                        }
+                    } catch (Throwable ignored) {}
+                }, "ap2-nqptp-log");
+                nqptpLogThread.setDaemon(true);
+                nqptpLogThread.start();
+
+                try { Thread.sleep(450L); } catch (InterruptedException ignored) {}
+                if (stopping || engineGen != myGen) return;
+            } else {
+                // Default AirPlay 2 NTP mode: completely root-free.
+                // Java NsdManager (startMdnsKeepAlive) starts & keeps /dev/socket/mdnsd (gid inet) alive,
+                // and shairport-sync binds only unprivileged ports (TCP 7000 + ephemeral UDP/TCP).
+                usedRootForEngine = false;
+                Log.i(TAG, "Starting AirPlay 2 in root-free NTP timing mode (ip=" + launchedWifiIpv4 + ")");
+                // Wait briefly for Android NsdService to bring up /dev/socket/mdnsd on cold boot
+                File mdnsSock = new File("/dev/socket/mdnsd");
+                for (int i = 0; i < 25 && !mdnsSock.exists() && !stopping && engineGen == myGen; i++) {
+                    try { Thread.sleep(100L); } catch (InterruptedException ignored) { break; }
+                }
+                if (stopping || engineGen != myGen) return;
+                // Remove any stale root-owned FIFO from earlier upgrades so shairport-sync recreates it as app UID
+                if (metaPipe.exists()) {
+                    metaPipe.delete();
+                }
             }
-
-            if (stopping || engineGen != myGen) return;
-
-            // Launch nqptp as a dedicated managed root process (must stay alive for AirPlay 2 PTP UDP 319/320/9000)
-            String nqptpCmd = "TBOX_SHM_DIR=" + q(shmDir.getAbsolutePath())
-                    + " exec " + q(nqptpBin.getAbsolutePath()) + " -v";
-            Process np = new ProcessBuilder("su", "-c", nqptpCmd).redirectErrorStream(true).start();
-            nqptpProc = np;
-            nqptpLogThread = new Thread(() -> {
-                try (BufferedReader br = new BufferedReader(new InputStreamReader(np.getInputStream(), StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = br.readLine()) != null) {
-                        Log.i(TAG, "[nqptp] " + line);
-                    }
-                } catch (Throwable ignored) {}
-            }, "ap2-nqptp-log");
-            nqptpLogThread.setDaemon(true);
-            nqptpLogThread.start();
-
-            try { Thread.sleep(450L); } catch (InterruptedException ignored) {}
-            if (stopping || engineGen != myGen) return;
 
             statusMessage = "正在启动 AirPlay 2 服务...";
             notifyUi();
 
-            // Launch shairport-sync via su so /dev/socket/mdnsd and shm are unconditionally accessible
-            // regardless of untrusted_app SELinux rules, while piping stdout PCM & stdin remote directly to us.
-            String spsCmd = "TBOX_SHM_DIR=" + q(shmDir.getAbsolutePath())
-                    + " TBOX_STDIN_REMOTE=1"
-                    + " exec " + q(spsBin.getAbsolutePath())
-                    + " -c " + q(confFile.getAbsolutePath())
-                    + " -v";
-            ProcessBuilder pb = new ProcessBuilder("su", "-c", spsCmd);
-            Process p = pb.start();
+            Process p;
+            if (ap2Ntp) {
+                ProcessBuilder pb = new ProcessBuilder(
+                        spsBin.getAbsolutePath(), "-c", confFile.getAbsolutePath(), vFlag);
+                pb.environment().put("TBOX_STDIN_REMOTE", "1");
+                pb.environment().put("TBOX_AP2_NTP", "1");
+                p = pb.start();
+            } else {
+                String spsCmd = "TBOX_SHM_DIR=" + q(shmDir.getAbsolutePath())
+                        + " TBOX_STDIN_REMOTE=1"
+                        + " exec " + q(spsBin.getAbsolutePath())
+                        + " -c " + q(confFile.getAbsolutePath())
+                        + " " + vFlag;
+                p = new ProcessBuilder("su", "-c", spsCmd).start();
+            }
             spsProc = p;
             spsStdin = p.getOutputStream();
 
@@ -504,14 +537,22 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
         Process p = spsProc;
         spsProc = null;
         if (p != null) {
-            try { p.destroy(); } catch (Throwable ignored) {}
+            try {
+                p.destroy();
+                if (!p.waitFor(500L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    p.destroyForcibly();
+                }
+            } catch (Throwable ignored) {}
         }
         Process np = nqptpProc;
         nqptpProc = null;
         if (np != null) {
             try { np.destroy(); } catch (Throwable ignored) {}
         }
-        runSuSync("killall libshairport_sync.so libnqptp.so 2>/dev/null || true");
+        if (usedRootForEngine) {
+            runSuSync("killall libshairport_sync.so libnqptp.so 2>/dev/null || true");
+            usedRootForEngine = false;
+        }
         clientConnected = false;
         clientName = "";
         isPlaying = false;
@@ -777,18 +818,32 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
         });
     };
 
+    private void seedWifiIpv4() {
+        try {
+            ConnectivityManager cm = connectivityManager != null
+                    ? connectivityManager
+                    : (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            // Scan all networks so Wi-Fi IPv4 is found even when 4G cellular is the active default route
+            for (Network net : cm.getAllNetworks()) {
+                NetworkCapabilities nc = cm.getNetworkCapabilities(net);
+                if (nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    String ip = extractIpv4(cm.getLinkProperties(net));
+                    if (!ip.isEmpty()) {
+                        lastWifiIpv4 = ip;
+                        return;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private void registerWifiNetworkCallback() {
         try {
             connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
             if (connectivityManager == null) return;
             // Seed current Wi-Fi IP so starting the service on an already-connected network doesn't double-launch
-            Network activeNet = connectivityManager.getActiveNetwork();
-            if (activeNet != null) {
-                NetworkCapabilities nc = connectivityManager.getNetworkCapabilities(activeNet);
-                if (nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                    lastWifiIpv4 = extractIpv4(connectivityManager.getLinkProperties(activeNet));
-                }
-            }
+            seedWifiIpv4();
             NetworkRequest req = new NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                     .build();
@@ -801,9 +856,9 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
                     if (!ip.equals(prev)) {
                         lastWifiIpv4 = ip;
                         Log.i(TAG, "Wi-Fi IPv4 changed: " + (prev.isEmpty() ? "<none>" : prev) + " -> " + ip);
-                        // Re-bind nqptp/shairport-sync & mDNS cleanly after boot DHCP or subnet switch
+                        // Wait 2.5 s so iPhone Personal Hotspot IPv6 RA/RDNSS settles before re-announcing mDNS
                         handler.removeCallbacks(wifiChangedRestartTask);
-                        handler.postDelayed(wifiChangedRestartTask, 1200L);
+                        handler.postDelayed(wifiChangedRestartTask, 2500L);
                     }
                 }
             };
@@ -1014,6 +1069,33 @@ public final class AirPlay2Service extends Service implements MetadataPipeReader
             return -1;
         } finally {
             if (p != null) try { p.destroy(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static boolean shouldUseAp2Ntp(String wifiIp) {
+        String mode = getSysProp("persist.tbox.airplay.ntp", "1");
+        if ("0".equals(mode) || "false".equalsIgnoreCase(mode)) return false;
+        if ("auto".equalsIgnoreCase(mode)) {
+            return wifiIp != null && wifiIp.startsWith("172.20.10.");
+        }
+        // Default ("1"): run AirPlay 2 in NTP timing mode everywhere (supports both Buffered
+        // type 103 and Realtime type 96 without nqptp/PTP, working on LAN and iPhone Personal Hotspot).
+        return true;
+    }
+
+    private static String getVerboseFlag() {
+        String v = getSysProp("persist.tbox.airplay.verbose", "-v");
+        if ("-v".equals(v) || "-vv".equals(v) || "-vvv".equals(v)) return v;
+        return "-v";
+    }
+
+    private static String getSysProp(String key, String defVal) {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            String v = (String) sp.getMethod("get", String.class, String.class).invoke(null, key, defVal);
+            return (v != null && !v.isEmpty()) ? v : defVal;
+        } catch (Throwable ignored) {
+            return defVal;
         }
     }
 

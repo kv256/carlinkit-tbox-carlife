@@ -142,3 +142,17 @@
 - **低时延动态 `AudioTrack` 引擎与暂停/恢复去爆音（`PcmAudioEngine`）**：
   - `sps.conf` 设置 `audio_backend_buffer_desired_length_in_seconds = 0.2`（替代 `stdout` 后端 1.0 s 默认值）、`pend`/`pfls` 即时 `softFlush()`（12 ms 线性淡出 + 25 ms 静音尾 + 远控暂停 1.2 s 尾包丢弃）、15 ms 起播淡入、150 ms 预缓冲与 ±6/+24/-18 Hz 时钟漂移伺服，消除暂停/恢复爆音；
   - `AudioTrack` 改为起播按需创建/空闲释放，并配合 `AudioDeviceCallback` 在 `r_submix`（CarLife USB 或桌面试听 `AudioTap`）建连/重建时自动无缝重开音轨，避免粘在空输出线程导致无声。
+- **纯 AirPlay 2 NTP 模式（彻底解决 iPhone 个人热点无法连接，2026-12-14）**：
+  - **根因**：车载场景盒子接入 iPhone 个人热点（`172.20.10.0/28` / `bridge100`）时，iOS 18 在热点桥接接口上禁止 IEEE 1588 PTP 时钟同步——在 `SETUP` 第一阶段协商 `timingProtocol: PTP` 后仅约 6 ms 即主动断开 RTSP，导致依赖 `nqptp` 的标准 AirPlay 2 无法建连。
+  - **方案（`TBOX_AP2_NTP=1`，默认全网络启用，彻底免 `nqptp`）**：在 `tbox-airplay/build_native.sh` 中为 `shairport-sync 5.8` 实现完整 AirPlay 2 NTP 协议栈：
+    1. 清除 `config.airplay_features` bit 41（`SupportsPTP`：`0x5c340` → `0x5c140`），绕过 `nqptp` 启动校验，仍以 `APST_airplay2` 广播完整 AirPlay 2 能力（含固定满音量 `volumeControlType=0`、Buffered Audio 与原生远控）；
+    2. 在 `rtsp.c` 放行 `ntp_stream` 完成两阶段 `SETUP`（一阶段分配 `eventPort` 与双向 UDP `timingPort` 并启动 `rtp_timing_receiver`；二阶段复用 `ts_ptp` 锚点管线），由 `rtp.c` 同时应答客户端 `0xd2`→`0xd3` 并以 `get_ptp_anchor_local_time_info_extended()` 注入 NTP 偏移与漂移斜率；
+    3. 对齐 NTP 70 年纪元差：iOS 在 AP2 NTP 的 `SETRATEANCHORTIME` 中发送开机秒数而 UDP `0xd3` 含 `2208988800 s`（1900→1970）偏移，`rtsp.c` 对 `< 2208988800` 的锚点秒自动 `+2208988800`；`rtp_ap2_control_receiver` 放宽至 `nread >= 20` 接收 20 字节 `0xd4` NTP 同步包；
+    4. **AP2 NTP 下实时音频（`type 96`，如 Bilibili）无 `shk` 解密**：实测当 `SupportsPTP=0` 时，iOS 对 `type 96` 实时音频流不在二阶段 `SETUP` 中下发 `shk`，而是通过 `HKDF-SHA512(ikm = pair_setup_result->shared_secret, salt = "DataStream-Salt" + decimal(streamConnectionID), info = "DataStream-Output-Encryption-Key")` 派生 32 字节 ChaCha20-Poly1305 会话密钥（`nonce = 0000 || tail8`、`aad = pkt[4:12]`）；已在 `rtsp.c` 通过 OpenSSL `HMAC(EVP_sha512())` 实现并修复重复二阶段 `SETUP` 的 `session_key` 释放；
+    5. **AP2 NTP 下切歌/远控空指针崩溃修复**：iOS 在 AP2 NTP 一阶段 `SETUP` 中不下发 `groupUUID`（`conn->airplay_gid == NULL`），`remote/remote.c` 的 `paramsPlist()` 直接传 `NULL` 给 `plist_new_string()` 触发 `SIGSEGV` 导致点击桌面音乐卡片上一曲/下一曲/暂停时断连；改为缺省回退至 `config.airplay_pi`。
+  - **免 Root 运行与切网加固（`AirPlay2Service.java`、`tbox_vd_input.sh`）**：
+    - `persist.tbox.airplay.ntp` 默认 `"1"`（可选 `"0"` 切回 PTP，独立 `airplay_device_id_offset` 避免 iOS 跨模式缓存音量条）；
+    - 默认 NTP 模式下不再需要 `nqptp`（免 UDP 319/320 特权口），`AirPlay2Service` 以应用自身 UID（带 `inet` 组直连由 `NsdManager` 保活的 `/dev/socket/mdnsd`）直接 `ProcessBuilder` 启动 `libshairport_sync.so`，`TboxAirPlay` **完全不再请求或依赖 Root 权限**；盒子侧单射频 `wlan0` 省电关闭与高德/思必驰 `CHANGE_WIFI_STATE` 扫描抑制已迁移至开机 Root 脚本 `magisk-module/service.d/tbox_vd_input.sh`；
+    - `seedWifiIpv4()` 遍历 `ConnectivityManager.getAllNetworks()`，解决带 4G 默认路由的盒子开机未识别 Wi-Fi IPv4 的问题；
+    - Wi-Fi IP 变更重启防抖从 `1.2 s` 调整为 `2.5 s`，等待 iPhone 个人热点 IPv6 RA/RDNSS 就绪后再重启引擎与 `mdnsd` 广播，避免切热点瞬间的 mDNS/IPv6 竞态。
+  - **实测验证**：桌面监听与 iPhone 个人热点实测均通过——免 `nqptp` 进程、iPhone 音量条保持锁定不可调、热点下 Bilibili（`type 96` 实时流 + `type 103` 缓冲流）、YouTube、YouTube Music 连续无缝切换均正常出声（NTP 往返时延 3–22 ms，零解密报错）。
